@@ -1,0 +1,2121 @@
+//! Gold Dungeon farming flow, adapted to the Quest Rust Native renderer.
+mod original;
+use crate::{frame::Frame, game::*, vision::*};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+// The Gold Dungeon reference measured these on a 1920×1080 game frame.
+const JOY: Point = (191, 901);
+const REACH: i32 = 100;
+const HOP: Point = (1852, 1006);
+const SKILLS: [Point; 3] = [(1531, 793), (1639, 792), (1747, 792)];
+const EXIT: Point = (960, 765);
+const EXIT_AREA: Region = (740, 795, 830, 1090);
+const MINIMAP: Region = (128, 246, 1556, 1906);
+const MAP_EXPANDED: Region = (128, 360, 1556, 1906);
+const JUMP_POINTS: [f64; 2] = [139.9, 214.0];
+const JUMP_TOLERANCE: f64 = 6.0;
+const MAP_SPEED: f64 = 90.0;
+const MAP_SCALE: f64 = 4.6;
+const FLOOR_HEIGHT: f64 = 190.0;
+const SAME_FLOOR: i32 = 90;
+const CLEAR_FRAMES: u32 = 5;
+const EMPTY_LIMIT: u32 = 40; // Legacy hunter only.
+// The jump pads are too close together to see both ends of the bottom floor.
+const BOTTOM_SWEEP: [f64; 2] = [98., 253.];
+const JUMP_SETTLE: f64 = 1.2;
+
+const HUD: &[Region] = &[
+    (0, 200, 0, 560),
+    (120, 640, 0, 75),
+    (0, 95, 780, 1450),
+    (0, 330, 1500, 1920),
+    (640, 1080, 1450, 1920),
+    (862, 1080, 760, 1180),
+    (950, 1070, 560, 780),
+    (1030, 1080, 0, 330),
+];
+
+fn in_hud((x, y): Point) -> bool {
+    HUD.iter()
+        .any(|&(y1, y2, x1, x2)| (x1..=x2).contains(&x) && (y1..=y2).contains(&y))
+}
+
+// A weak [Lv. match can be the outline of a ledge, a prop or HUD text.
+// A real label has pale letters on a dark strip, even with an empty HP bar.
+fn mob_plate(f: &Frame, (x, y): Point) -> bool {
+    if !(0..1920).contains(&x) || !(26..1079).contains(&y) {
+        return false;
+    }
+    let mut ink = 0;
+    let mut dark = 0;
+    let mut area = 0;
+    for p in pixels(f, (y - 23, y - 3, x - 48, x + 44)) {
+        let hi = p[0].max(p[1]).max(p[2]);
+        let lo = p[0].min(p[1]).min(p[2]);
+        ink += i32::from(lo > 155);
+        dark += i32::from(hi < 110);
+        area += 1;
+    }
+    area > 0 && ink * 100 >= area * 6 && dark * 100 >= area * 18
+}
+
+// Bands describe template origins (not centers). Keep the whole middle strip:
+// labels can enter at either edge of the camera. Include the template's last
+// pixels in each search, but never score the same origin in two bands.
+fn level_hits(v: &Templates, f: &Frame, t: &Frame, threshold: f32) -> Vec<(f32, Point)> {
+    // The point used by both hunters is 50 px right and 22 px below [Lv.
+    // Allow extra space near the HUD for matching adjacent player names.
+    let bands = [
+        (0, 179, 500, 1480),
+        (179, 309, 0, 1480),
+        (309, 619, 0, 1920),
+        (619, 1080, 0, 1430),
+    ];
+    let mut hits = Vec::new();
+    for (top, bottom, left, right) in bands {
+        let search = (
+            top,
+            bottom + t.height as i32 - 1,
+            left,
+            right + t.width as i32 - 1,
+        );
+        hits.extend(v.hits_with_mode(f, t, search, threshold, true));
+    }
+    // The native-font detector suppresses nearby duplicates in score order.
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    hits
+}
+
+fn level_marks(v: &Templates, frame: &Frame) -> Result<Vec<Point>> {
+    let mut marks: Vec<Point> = Vec::new();
+    // Prefer a clean Native capture of the current game's level-name font.
+    // Keep the archived dungeon image as a fallback for the older font variant.
+    for (name, threshold) in [("gold/lv_native", 0.82), ("gold/lv_prefix", 0.79)] {
+        let template = v.get(name).context("ไม่พบภาพป้าย [Lv. ของดันทอง")?;
+        for (_, (x, y)) in level_hits(v, frame, template, threshold) {
+            let point = (
+                x - template.width as i32 / 2,
+                y - template.height as i32 / 2,
+            );
+            if marks
+                .iter()
+                .all(|&(px, py)| (px - point.0).abs() >= 25 || (py - point.1).abs() >= 10)
+            {
+                marks.push(point);
+            }
+        }
+        if !marks.is_empty() {
+            break;
+        }
+    }
+    Ok(marks)
+}
+
+fn dungeon_cleared(frame: &Frame) -> bool {
+    let region = crop(frame, EXIT_AREA);
+    if region.bgr.is_empty() {
+        return false;
+    }
+    let (mut blue, mut red, mut button_pixels) = (0u64, 0u64, 0usize);
+    let (mut left_blue, mut right_blue, mut white_label) = (0, 0, 0);
+    let width = region.width as usize;
+    for (i, p) in region.bgr.chunks_exact(3).enumerate() {
+        blue += u64::from(p[0]);
+        red += u64::from(p[2]);
+        let x = i % width;
+        let y = i / width;
+        if p[0] > 180 && i16::from(p[0]) - i16::from(p[2]) > 45 {
+            button_pixels += 1;
+            if x < width / 3 {
+                left_blue += 1;
+            }
+            if x >= width - width / 3 {
+                right_blue += 1;
+            }
+        }
+        if (width / 3..width - width / 3).contains(&x)
+            && (6..region.height as usize - 6).contains(&y)
+            && p.iter().all(|&channel| channel > 215)
+        {
+            white_label += 1;
+        }
+    }
+    let count = region.bgr.len() / 3;
+    let side_size = width / 3 * region.height as usize;
+    // Blue fog or combat effects can satisfy the archived mean-color test.
+    // Require a broad button-colored area on both sides and a white center label.
+    blue > 180 * count as u64
+        && blue > red + 60 * count as u64
+        && button_pixels * 2 > count
+        && left_blue * 10 >= side_size * 7
+        && right_blue * 10 >= side_size * 7
+        && white_label >= 40
+}
+
+const MAP_TOGGLE: Region = (120, 166, 1556, 1600);
+fn expanded(v: &Templates, f: &Frame) -> bool {
+    let white = |r| pixels(f, r).filter(|p| p.iter().all(|&c| c > 215)).count();
+    if v.find(f, "gold/map_minus", MAP_TOGGLE, 0.90, true)
+        .is_some()
+        || (white((139, 143, 1558, 1587)) > 65 && white((129, 138, 1566, 1577)) < 18)
+    {
+        return true;
+    }
+    // Bright scenery behind the toggle can mask its outline mid-jump.
+    // Require the lower part of the expanded map as independent evidence.
+    if white((138, 144, 1558, 1587)) < 40
+        || v.find(f, "gold/map_plus", MAP_TOGGLE, 0.80, true).is_some()
+        || !on_gold_map(v, f)
+    {
+        return false;
+    }
+    // On the bottom floor the marker itself is below the compact map.
+    let lower_pin = pixels(f, (254, 281, 1556, 1906))
+        .filter(|p| p[0] < 85 && p[1] >= 182 && p[2] >= 210 && p[2].abs_diff(p[1]) < 36)
+        .count()
+        >= 33;
+    let anchor = v
+        .get("gold/floor_anchor")
+        .and_then(|template| v.best(f, template, (129, 350, 1625, 1840), true));
+    anchor.is_some_and(|(score, (_, y))| score >= 0.73 && (y >= 248 || (lower_pin && y >= 155)))
+        || (lower_pin
+            && v.find(f, "gold/upper_ledge", (208, 283, 1625, 1840), 0.82, true)
+                .is_some())
+        || v.find(f, "gold/upper_ledge", (248, 360, 1625, 1840), 0.85, true)
+            .is_some()
+}
+
+// Keep the main loop in control of disconnects, completion and stop requests.
+#[derive(Default)]
+struct MapRecovery {
+    since: Option<Instant>,
+    taps: u8,
+}
+impl MapRecovery {
+    fn retry(&mut self, root: &Path, s: &Screen, frame: &Frame, stop: Option<&Path>) -> Result<()> {
+        if self.since.is_none() {
+            s.say("ดันทอง -> อ่านแผนที่ไม่ชัด พักจอยรอภาพนิ่ง");
+        }
+        let elapsed = self.since.get_or_insert_with(Instant::now).elapsed();
+        if elapsed >= Duration::from_secs(20) {
+            let dir = root.join("shots");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("gold_map_{}.png", s.device.info.index));
+            frame.save_png(&path)?;
+            bail!(
+                "ดันทอง -> รอแผนที่ 20 วินาที แตะขยาย {} ครั้ง ยังไม่พร้อม ดูภาพ {}",
+                self.taps,
+                path.display()
+            );
+        }
+        if elapsed >= Duration::from_millis(500) && self.taps < 4 {
+            if let Some(p) = s.v.find(frame, "gold/map_plus", MAP_TOGGLE, 0.90, true) {
+                wait(0.2);
+                let next = s.ensure_landscape()?;
+                if !stopped(stop)
+                    && !dungeon_cleared(&next)
+                    && on_gold_map(s.v, &next)
+                    && !expanded(s.v, &next)
+                    && hp_ratio(s.v, &next) >= 0.025
+                    && s.v
+                        .find(&next, "gold/map_plus", MAP_TOGGLE, 0.90, true)
+                        .is_some()
+                {
+                    self.taps += 1;
+                    s.say(format!("ดันทอง -> พบแผนที่ย่อ กดขยาย {}/4", self.taps));
+                    s.tap(p)?;
+                    wait(1.6);
+                }
+                return Ok(());
+            }
+        }
+        wait(0.35);
+        Ok(())
+    }
+}
+
+// Calibration runs outside the farming loop.
+fn expand_map(s: &Screen, stop: Option<&Path>) -> Result<()> {
+    let mut recovery = MapRecovery::default();
+    loop {
+        let frame = s.ensure_landscape()?;
+        if stopped(stop) || dungeon_cleared(&frame) || expanded(s.v, &frame) {
+            return Ok(());
+        }
+        ensure!(on_gold_map(s.v, &frame), "ไม่พบแผนที่ดันทองขณะทดสอบ");
+        recovery.retry(Path::new("."), s, &frame, stop)?;
+    }
+}
+fn yellow_stem(frame: &Frame, large: bool) -> Option<Point> {
+    let region = if large { MAP_EXPANDED } else { MINIMAP };
+    // Match the solid yellow stem. Floor edges can touch the outline and merge
+    // it with the scenery when connected components are used on the whole map.
+    let width = frame.width as usize;
+    let yellow = |x: usize, y: usize| {
+        let i = (y * width + x) * 3;
+        let p = &frame.bgr[i..i + 3];
+        p[0] < 85 && p[1] >= 182 && p[2] >= 210 && p[2].abs_diff(p[1]) < 36
+    };
+    let mut best = None;
+    let mut best_count = 32;
+    for y in region.0 + 5..region.1 - 6 {
+        for x in region.2 + 3..region.3 - 3 {
+            if !yellow(x as usize, y as usize) {
+                continue;
+            }
+            let mut count = 0;
+            for row in y - 5..=y + 5 {
+                for col in x - 2..=x + 2 {
+                    count += i32::from(yellow(col as usize, row as usize));
+                }
+            }
+            if count > best_count {
+                let normalized = y - region.0 - 3 - if large { 60 } else { 0 };
+                if (-18..=85).contains(&normalized) {
+                    best_count = count;
+                    best = Some((x - region.2, normalized));
+                }
+            }
+        }
+    }
+    best
+}
+fn map_pin(v: &Templates, frame: &Frame) -> Option<Point> {
+    let large = expanded(v, frame);
+    let best = yellow_stem(frame, large);
+    if large {
+        let (x, y) = best?;
+        if let Some((_, ledge)) = v
+            .best(
+                frame,
+                v.get("gold/upper_ledge")?,
+                (208, 283, 1625, 1840),
+                true,
+            )
+            .filter(|(score, _)| *score > 0.82)
+        {
+            // Secondary ledge aligns with the primary ledge 64 map pixels below it.
+            return Some((x, y + 96 - ledge.1));
+        }
+        let (_, anchor) = v
+            .best(
+                frame,
+                v.get("gold/floor_anchor")?,
+                (129, 350, 1625, 1840),
+                true,
+            )
+            .filter(|(score, _)| *score >= 0.73)?;
+        // Camera follows the player. The long central ledge is at y=191 on floor two.
+        return Some((x, y + (191 - anchor.1) - 31));
+    }
+    best
+}
+
+// 25x3 closing on binary masks. A 25-bit sliding window avoids rescanning
+// each horizontal neighbourhood. Process vertical neighbours in row order.
+fn horizontal(row: &[u8], out: &mut [u8], dilate: bool) {
+    const WINDOW: u32 = (1 << 25) - 1;
+    let pad = if dilate { 0 } else { 255 };
+    let mut bits = if dilate { 0 } else { WINDOW };
+    let data = row.iter().copied().chain(std::iter::repeat(pad).take(12));
+    for (i, pixel) in data.enumerate() {
+        bits = ((bits << 1) | u32::from(pixel != 0)) & WINDOW;
+        if i >= 12 {
+            let on = if dilate { bits != 0 } else { bits == WINDOW };
+            out[i - 12] = if on { 255 } else { 0 };
+        }
+    }
+}
+
+fn vertical(src: &[u8], dst: &mut [u8], width: usize, dilate: bool) {
+    let last = src.len() - width;
+    for (y, row) in dst.chunks_exact_mut(width).enumerate() {
+        let i = y * width;
+        let above = &src[i.saturating_sub(width)..][..width];
+        let mid = &src[i..][..width];
+        let below = &src[(i + width).min(last)..][..width];
+        for x in 0..width {
+            row[x] = if dilate {
+                above[x] | mid[x] | below[x]
+            } else {
+                above[x] & mid[x] & below[x]
+            };
+        }
+    }
+}
+
+fn join_text(mask: &[u8], width: usize) -> Vec<u8> {
+    let mut scratch = vec![0; mask.len()];
+    let mut output = vec![0; mask.len()];
+    for dilate in [true, false] {
+        let src = if dilate { mask } else { &output };
+        for (row, out) in src.chunks_exact(width).zip(scratch.chunks_exact_mut(width)) {
+            horizontal(row, out, dilate);
+        }
+        vertical(&scratch, &mut output, width, dilate);
+    }
+
+    output
+}
+
+fn label_blobs(v: &Templates, mask: &[u8], width: usize) -> Vec<Blob> {
+    // Player labels can move with the camera, even during a jump. Keep all
+    // pixels here so connected components touching the HUD are not split.
+    let joined = join_text(mask, width);
+    v.blobs(&joined, width as i32, (mask.len() / width) as i32, 0, true)
+}
+
+fn dark_ratio(frame: &Frame, region: Region) -> f64 {
+    let (mut dark, mut total) = (0, 0);
+    for pixel in pixels(frame, region) {
+        total += 1;
+        dark += usize::from(pixel.iter().all(|&channel| channel < 130));
+    }
+    if total == 0 {
+        0.0
+    } else {
+        dark as f64 / total as f64
+    }
+}
+
+fn plate_uniformity(frame: &Frame, (y1, y2, x1, x2): Region) -> f64 {
+    let mut flat = 0;
+    let mut count = 0;
+    for y in y1..y2 {
+        let mut row = pixels(frame, (y, y + 1, x1, x2));
+        let Some(mut previous) = row.next() else {
+            continue;
+        };
+        for pixel in row {
+            count += 1;
+            flat += usize::from(
+                pixel
+                    .iter()
+                    .zip(previous)
+                    .all(|(&a, &b)| a.abs_diff(b) <= 14),
+            );
+            previous = pixel;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        flat as f64 / count as f64
+    }
+}
+
+fn tracking_bonus(center: Point, previous: Option<Point>) -> f64 {
+    previous.map_or(0., |(px, py)| {
+        let distance = f64::from((center.0 - px).pow(2) + (center.1 - py).pow(2)).sqrt();
+        (1.0 - distance / 240.0).max(0.0) * 0.40
+    })
+}
+
+// Lava can be red below the player. A mob HP bar forms a horizontal line,
+// whereas a title is made of coloured glyphs on both sides above the name.
+fn paired_name(frame: &Frame, title: &[u8], x: i32, top: i32, bottom: i32) -> bool {
+    let width = frame.width as usize;
+    if x < 30 || x + 30 >= frame.width as i32 || top < 30 || bottom + 13 >= frame.height as i32 {
+        return false;
+    }
+    let mut rows = 0;
+    for y in top - 29..top - 4 {
+        let mid = y as usize * width + x as usize;
+        if title[mid - 60.min(x as usize)..mid]
+            .iter()
+            .filter(|&&c| c != 0)
+            .count()
+            >= 5
+            && title[mid..mid + 60.min(width - x as usize)]
+                .iter()
+                .filter(|&&c| c != 0)
+                .count()
+                >= 5
+        {
+            rows += 1;
+        }
+    }
+    if rows < 7 {
+        return false;
+    }
+    !(bottom..bottom + 13).any(|y| {
+        pixels(frame, (y, y + 1, x - 30, x + 30))
+            .filter(|p| p[2] > 160 && p[1] < 80 && p[0] < 80)
+            .count()
+            >= 34
+    })
+}
+
+fn player(v: &Templates, frame: &Frame, marks: &[Point], previous: Option<Point>) -> Option<Point> {
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let quest_tracker = v
+        .find(
+            frame,
+            "gold/quest_tracker_icon",
+            (205, 290, 0, 65),
+            0.85,
+            true,
+        )
+        .is_some();
+    let text: Vec<u8> = frame
+        .bgr
+        .chunks_exact(3)
+        .map(|p| {
+            let (b, g, r) = (i16::from(p[0]), i16::from(p[1]), i16::from(p[2]));
+            if [b, g, r].into_iter().min().unwrap() >= 150
+                && (b - g).abs() < 28
+                && (g - r).abs() < 28
+                && (b - r).abs() < 28
+            {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    let excluded = |x, y| {
+        in_hud((x, y)) || (quest_tracker && (0..380).contains(&x) && (200..490).contains(&y))
+    };
+    let mut candidates = Vec::new();
+
+    // A title followed by a centered dark nameplate can locate the character
+    // even if adjacent monster labels overlap the sides of the name.
+    // The title is optional, and no specific title or name is matched.
+    let title_mask: Vec<u8> = frame
+        .bgr
+        .chunks_exact(3)
+        .enumerate()
+        .map(|(i, p)| {
+            let (b, g, r) = (i16::from(p[0]), i16::from(p[1]), i16::from(p[2]));
+            let green = (95..=225).contains(&g) && r >= 55 && g - r >= 14 && g - b >= 30;
+            let blue = (72..=155).contains(&g) && b >= 155 && g - r >= 25 && b - g >= 62;
+            if !green && !blue {
+                return 0;
+            }
+            // Keep the lettering on the nameplate separate from blue skill
+            // effects or a green background touching the plate's edges.
+            let y = i / width;
+            if y < 14 || y + 14 >= height {
+                return 0;
+            }
+            let dark = |row: usize| {
+                let start = (row * width + i % width) * 3;
+                frame.bgr[start..start + 3].iter().all(|&c| c < 130)
+            };
+            if (6..=14).any(|dy| dark(y - dy)) && (6..=14).any(|dy| dark(y + dy)) {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    for b in label_blobs(v, &title_mask, width) {
+        let x = b.x + b.w / 2;
+        let end = b.y + b.h;
+        if !(30..=300).contains(&b.w)
+            || !(8..=24).contains(&b.h)
+            || b.area < 100.
+            || x < 30
+            || x >= frame.width as i32 - 30
+            || end + 25 >= frame.height as i32
+            || excluded(x, b.y)
+        {
+            continue;
+        }
+        if dark_ratio(frame, (b.y - 3, b.y, b.x, b.x + b.w)) < 0.50
+            || dark_ratio(frame, (b.y, end, b.x, b.x + b.w)) < 0.30
+        {
+            continue;
+        }
+        // Look for bright neutral lettering below the center of the title in
+        // a narrow strip so that neighbouring enemies do not merge into it.
+        let rows: Vec<i32> = (end + 2..end + 25)
+            .filter(|&y| {
+                let start = y as usize * width + (x - 15) as usize;
+                text[start..start + 30].iter().filter(|&&p| p != 0).count() >= 4
+            })
+            .collect();
+        let (Some(&top), Some(&bottom)) = (rows.first(), rows.last()) else {
+            continue;
+        };
+        if !(8..=21).contains(&(bottom - top + 1))
+            || rows.len() < 8
+            || dark_ratio(frame, (top, bottom + 1, x - 15, x + 15)) < 0.22
+            || dark_ratio(frame, (bottom + 1, bottom + 4, x - 15, x + 15)) < 0.55
+            || !paired_name(frame, &title_mask, x, top, bottom + 1)
+                && color_ratio(v, frame, (bottom + 1, bottom + 12, x - 15, x + 15), |p| {
+                    red(p, 150, 150)
+                }) > 0.20
+        {
+            continue;
+        }
+        let p = (x, bottom + 1);
+        candidates.push((p, 1.7 + tracking_bonus(p, previous)));
+    }
+
+    for b in label_blobs(v, &text, width) {
+        if !(12..=300).contains(&b.w) || !(8..=28).contains(&b.h) || b.area < 65. {
+            continue;
+        }
+        let center = (b.x + b.w / 2, b.y + b.h);
+        if excluded(center.0, b.y)
+            || marks.iter().any(|&(x, y)| {
+                (b.x - 8..=b.x + 34).contains(&x) && (b.y - 8..=b.y + 10).contains(&y)
+            })
+        {
+            continue;
+        }
+        let (mut gray, mut dark) = (0, 0);
+        for y in b.y as usize..(b.y + b.h) as usize {
+            for x in b.x as usize..(b.x + b.w) as usize {
+                let i = y * width + x;
+                gray += usize::from(text[i] != 0);
+                dark += usize::from(frame.bgr[i * 3..i * 3 + 3].iter().all(|&p| p < 125));
+            }
+        }
+        let size = (b.w * b.h) as f64;
+        let gray_ratio = gray as f64 / size;
+        if gray_ratio < 0.13 || dark as f64 / size < 0.22 {
+            continue;
+        }
+        // Player names are rendered on a dark backing plate. Check its top
+        // and bottom edges, regardless of the letters or character class.
+        let plate_edge = |y1, y2| dark_ratio(frame, (y1, y2, b.x, b.x + b.w));
+        let top = plate_edge(b.y - 3, b.y);
+        let bottom = plate_edge(center.1, center.1 + 3);
+        if top < 0.55 || bottom < 0.55 {
+            continue;
+        }
+        let uniformity = (plate_uniformity(frame, (b.y - 3, b.y, b.x, b.x + b.w))
+            + plate_uniformity(frame, (center.1, center.1 + 3, b.x, b.x + b.w)))
+            / 2.0;
+        let supported = paired_name(frame, &title_mask, center.0, b.y, center.1);
+        if uniformity < 0.72 && !supported {
+            continue;
+        }
+        // A visible red HP strip beneath a name is extra evidence of a mob.
+        // The level-prefix template remains the primary monster detector.
+        let health = (center.1, center.1 + 13, b.x - 6, b.x + b.w + 6);
+
+        if !supported && color_ratio(v, frame, health, |p| red(p, 150, 150)) > 0.20 {
+            continue;
+        }
+        // A character title in green, when present, helps choose the player
+        // name over other gray text during the initial observation.
+        let title = (b.y - 28, b.y - 3, center.0 - 85, center.0 + 85);
+        let title_bonus = color_ratio(v, frame, title, |p| {
+            in_range(p, [34, 85, 95], [78, 255, 255])
+        });
+        let plate_score = (top + bottom) / 2.0;
+        let score =
+            gray_ratio * 0.5 + plate_score * 0.4 + uniformity * 0.55 + title_bonus.min(0.12) * 3.0;
+        if supported || score >= 1.05 {
+            candidates.push((
+                center,
+                score + if supported { 0.65 } else { 0.0 } + tracking_bonus(center, previous),
+            ));
+        }
+    }
+    candidates.retain(|&(p, _)| !in_hud(p));
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (position, score) = *candidates.first()?;
+    // Two similarly plausible labels may belong to other players or mobs.
+    // With no reliable location, leave movement decisions to the next frame.
+    if candidates.iter().skip(1).any(|&(other, value)| {
+        score - value < 0.09
+            && ((position.0 - other.0).abs() > 60 || (position.1 - other.1).abs() > 28)
+    }) {
+        return None;
+    }
+    Some(position)
+}
+
+fn gold_field(v: &Templates, frame: &Frame) -> bool {
+    // The AUTO label can turn grey during combat. The dungeon exit icon
+    // remains visible and the caller also verifies the gold map name and HP.
+    if v.find(frame, "gold/inside_exit", (0, 82, 1660, 1785), 0.9, false)
+        .is_some()
+    {
+        return true;
+    }
+    // In the dungeon the standard menu is hidden. The monochrome AUTO label
+    // is still visible, with the blue MP bar in the upper-left HUD.
+    v.find(frame, "gold/field_auto", (650, 725, 1600, 1700), 0.85, true)
+        .is_some()
+        && (hp_ratio(v, frame) >= 0.025
+            || color_ratio(v, frame, (40, 60, 80, 300), |p| {
+                in_range(p, [95, 100, 110], [135, 255, 255])
+            }) > 0.10)
+}
+
+fn hp_ratio(v: &Templates, frame: &Frame) -> f64 {
+    color_ratio(v, frame, (20, 37, 80, 300), |p| red(p, 110, 100))
+}
+
+struct Observation {
+    mobs: Vec<Point>,
+    player: Option<Point>,
+    marker: Option<Point>,
+    cleared: bool,
+}
+
+fn needs_name(obs: &Observation) -> bool {
+    obs.player.is_none() && (!obs.mobs.is_empty() || obs.marker.is_none())
+}
+
+// A skill can hide the nameplate while enemies on another floor remain visible.
+// During that gap keep evidence only. Never act on a predicted player position.
+fn can_pause_clear(obs: &Observation, anchor: Option<(Point, i32)>, missing: u32) -> bool {
+    let (Some(((x, y), player_y)), Some((px, py))) = (anchor, obs.marker) else {
+        return false;
+    };
+    missing <= 3
+        && (px - x).abs() <= 2
+        && (py - y).abs() <= 3
+        && obs
+            .mobs
+            .iter()
+            .all(|&(_, my)| (my - player_y).abs() > SAME_FLOOR + 15)
+}
+
+fn observe(v: &Templates, frame: &Frame, previous: Option<Point>) -> Result<Observation> {
+    ensure!(landscape(frame), "ดันทองต้องใช้ภาพ Native 1920x1080");
+    if dungeon_cleared(frame) {
+        return Ok(Observation {
+            mobs: vec![],
+            player: None,
+            marker: None,
+            cleared: true,
+        });
+    }
+    let mut marks = level_marks(v, frame)?;
+    // Bright effects can wash out the level prefix. Only accept weaker
+    // matches if a thin red health strip corroborates the nameplate.
+    // A clear nameplate upstairs must not suppress weak matches next to the player.
+    {
+        for key in ["gold/lv_native", "gold/lv_prefix"] {
+            let t = v.get(key).context("missing gold level template")?;
+            for (_, (cx, cy)) in level_hits(v, frame, t, 0.50) {
+                let x = cx - t.width as i32 / 2;
+                let y = cy - t.height as i32 / 2;
+                if x < 10 || x > 1760 || y < 30 || y > 1000 || in_hud((x+50,y+22)) {
+                    continue;
+                }
+                // A nearly defeated mob may have just 10 coloured pixels
+                // remaining. Require a left-aligned start and two matching rows.
+                let strip = (y+24..y+36).any(|r| {
+                    let bar = |p: &[u8]| p[2] > 190 && p[1] < 145 && p[0] < 155
+                        && p[2] - p[1] > 90 && p[1].abs_diff(p[0]) < 32;
+                    (r..r+2).all(|row| {
+                        pixels(frame, (row, row+1, x-10, x+14)).filter(|p| bar(p)).count() >= 8
+                            && pixels(frame, (row, row+1, x-20, x-10)).filter(|p| bar(p)).count() < 3
+                    })
+                });
+                if strip && mob_plate(frame, (x+50,y+22)) && marks.iter()
+                    .all(|&(mx,my)| (mx-x).abs() >= 25 || (my-y).abs() >= 10) {
+                    marks.push((x,y));
+                }
+            }
+        }
+    }
+    let mobs = marks
+        .iter()
+        .map(|&(x, y)| (x + 50, y + 22))
+        .filter(|&p| !in_hud(p) && mob_plate(frame, p))
+        .collect();
+    Ok(Observation {
+        mobs,
+        player: player(v, frame, &marks, previous),
+        marker: map_pin(v, frame),
+        cleared: false,
+    })
+}
+
+// The bright lava shows through the player's name and guild plates.
+// Require two aligned rows of neutral lettering with dark backing, and
+// use the upper row for floor comparisons. Never target the guild tag.
+fn stacked_player(v: &Templates, frame: &Frame) -> Option<Point> {
+    let mask: Vec<u8> = frame.bgr.chunks_exact(3).map(|p| {
+        let low = p[0].min(p[1]).min(p[2]);
+        let high = p[0].max(p[1]).max(p[2]);
+        if low >= 145 && high - low < 32 { 255 } else { 0 }
+    }).collect();
+    let labels: Vec<_> = label_blobs(v, &mask, frame.width as usize)
+        .into_iter()
+        .filter(|b| (42..=245).contains(&b.w) && (10..=24).contains(&b.h)
+            && b.area >= 150. && b.y > 175 && b.y < 940
+            && b.x > 55 && b.x+b.w < 1860 && !in_hud((b.x+b.w/2,b.y))
+            && dark_ratio(frame,(b.y,b.y+b.h,b.x,b.x+b.w)) > 0.25)
+        .map(|b| (b.x+b.w/2,b.y+b.h))
+        .collect();
+    labels.iter().copied().filter(|&(x,y)| {
+        labels.iter().any(|&(gx,gy)| (gx-x).abs() <= 30 && (22..=38).contains(&(gy-y)))
+    }).min_by_key(|&(x,y)| (x-960).abs() + (y-640).abs())
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    plate: Option<Frame>,
+    last: Option<Point>,
+    marker: Option<Point>,
+    misses: u8,
+    pending: Option<Point>,
+}
+
+impl Tracker {
+    fn update(&mut self, v: &Templates, frame: &Frame, obs: &mut Observation) -> Result<bool> {
+        let hint = self.last.map(|(x, y)| {
+            let delta = self.marker.zip(obs.marker).map_or(0, |(a, b)| b.0 - a.0);
+            (x + (f64::from(delta) * MAP_SCALE).round() as i32, y)
+        });
+        if let (Some(plate), Some((x, y))) = (&self.plate, hint) {
+            // Search around the predicted label, not the entire scene. A scrolling
+            // camera can leave the label stationary even while the map pin moves.
+            let r = (
+                (y - 245).max(150),
+                (y + 245).min(1000),
+                (x - 305).max(75),
+                (x + 305).min(1840),
+            );
+            if r.1 - r.0 > plate.height as i32 && r.3 - r.2 > plate.width as i32 {
+                if let Some((score, (cx, cy))) = v.best(frame, plate, r, true) {
+                    let p = (cx, cy + 10);
+                    if score >= 0.82
+                        && !in_hud(p)
+                        && !obs
+                            .mobs
+                            .iter()
+                            .any(|&(mx, my)| (mx - cx).abs() < 48 && (my - p.1).abs() < 23)
+                    {
+                        obs.player = Some(p);
+                    }
+                }
+            }
+        }
+        if let (Some((x, y)), Some((px, py))) = (obs.player, hint) {
+            if (x - px).abs() > 305 || (y - py).abs() > 245 {
+                obs.player = None;
+            }
+        }
+        let mut recovered = false;
+        if self.misses >= 2 && obs.player.is_none() && obs.marker.is_some() && !obs.cleared {
+            // Prefer the camera centre over distant monster labels on lava.
+            let backup = original::detect(v, frame, self.pending.or(Some((960, 640))))?;
+            let candidate = stacked_player(v, frame).or(backup.player).filter(|&(x, y)| {
+                !in_hud((x, y)) && !obs.mobs.iter().chain(&backup.mobs)
+                    .any(|&(mx, my)| (mx-x).abs() < 55 && (my-y).abs() < 28)
+            });
+            if let (Some((x,y)), Some((cx,cy))) = (self.pending, candidate) {
+                if (cx-x).abs() <= 48 && (cy-y).abs() <= 24 {
+                    obs.player = candidate;
+                    self.plate = None;
+                    recovered = true;
+                }
+            }
+            self.pending = candidate;
+            for mob in backup.mobs {
+                if obs.mobs.iter().all(|&(x,y)| (x-mob.0).abs() > 45 || (y-mob.1).abs() > 25) {
+                    obs.mobs.push(mob);
+                }
+            }
+        } else {
+            self.pending = None;
+        }
+        if let Some((x, y)) = obs.player {
+            self.pending = None;
+            if self.plate.is_none() && x > 50 && x < 1870 && y > 25 {
+                self.plate = Some(crop(frame, (y - 22, y + 2, x - 39, x + 39)));
+            }
+            self.last = obs.player;
+            self.marker = obs.marker;
+            self.misses = 0;
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= 4 {
+                self.plate = None;
+                self.last = None;
+                self.marker = None;
+            }
+        }
+        Ok(recovered)
+    }
+}
+
+// Floor values are relative to the minimap ledge, not screen coordinates.
+// Only the middle ledge is split. Cross it via the continuous floor below.
+const LEFT: f64 = 145.;
+const RIGHT: f64 = 208.;
+// Land away from the middle gap even if the character drifts during takeoff.
+const BOTTOM_PADS: [f64; 2] = [128., 225.];
+fn floor_band(y: i32) -> usize {
+    match y {
+        58.. => 0,
+        22..=57 => 1,
+        -28..=21 => 2,
+        -60..=-29 => 3,
+        -91..=-61 => 4,
+        _ => 5,
+    }
+}
+fn side(x: i32) -> usize {
+    usize::from(x >= 175)
+}
+fn point_for(side: usize) -> f64 {
+    [LEFT, RIGHT][side]
+}
+
+#[derive(Default)]
+struct Survey {
+    seen: [[bool; 2]; 6],
+    cross_to: Option<usize>,
+    previous: Option<Point>,
+    stalled: u8,
+}
+impl Survey {
+    // On the split ledge the nearest label in screen space can be across
+    // the gap. Prefer reachable enemies, then cross via the floor below.
+    fn across(&self, p: Point, dx: i32) -> bool {
+        if !matches!(floor_band(p.1), 1 | 4) || dx.abs() <= 160 {
+            return false;
+        }
+        let enemy = p.0 as f64 + dx as f64 / MAP_SCALE;
+        side(p.0) != side(enemy.round() as i32)
+    }
+    fn next_step(&mut self, p: Point, above: bool) -> Option<f64> {
+        let band = floor_band(p.1);
+        // A split ledge is not walkable from end to end. An unseen ledge
+        // is not evidence of a mob. Only a confirmed target warrants a drop.
+        if matches!(band, 1 | 4) && above {
+            self.seen[band][side(p.0)] = true;
+            return None;
+        }
+        self.scan(p)
+    }
+    fn scan(&mut self, p: Point) -> Option<f64> {
+        let band = floor_band(p.1);
+        let row = &mut self.seen[band];
+        let ends = if band == 0 { BOTTOM_SWEEP } else { [LEFT, RIGHT] };
+        let x = f64::from(p.0);
+        if x <= ends[0] + JUMP_TOLERANCE {
+            row[0] = true;
+        }
+        if x >= ends[1] - JUMP_TOLERANCE {
+            row[1] = true;
+        }
+        if !row[0] || !row[1] {
+            let dest = if row[0] { 1 } else if row[1] { 0 } else { side(p.0) };
+            return Some(ends[dest]);
+        }
+        if matches!(band, 0 | 3) {
+            if let Some(dest) = self.cross_to {
+                // Once across, only JumpCheck may adjust the launch X.
+                // Walking back to the crossing waypoint would fight the jump pad.
+                if side(p.0) != dest {
+                    return Some(point_for(dest));
+                }
+            }
+        }
+        None
+    }
+    fn landed(&mut self, pin: Point) {
+        let band = floor_band(pin.1);
+        if matches!(band, 1 | 4) && self.cross_to == Some(side(pin.0)) {
+            // Preserve the other ledge, which was checked before dropping.
+            self.seen[band][side(pin.0)] = false;
+            self.cross_to = None;
+        } else if !matches!(band, 0 | 3) || self.cross_to.is_none() {
+            self.rescan(pin);
+        }
+        self.previous = None;
+        self.stalled = 0;
+    }
+    fn rescan(&mut self, pin: Point) {
+        let band = floor_band(pin.1);
+        if matches!(band, 1 | 4) {
+            self.seen[band][side(pin.0)] = false;
+        } else {
+            self.seen[band] = [false; 2];
+        }
+        self.previous = None;
+        self.stalled = 0;
+    }
+    fn walk(&mut self, s: &Screen, p: Point, target: f64) -> Result<()> {
+        if self
+            .previous
+            .is_some_and(|q| (q.0 - p.0).abs() < 3 && (q.1 - p.1).abs() < 5)
+        {
+            self.stalled += 1;
+        } else {
+            self.stalled = 0;
+        }
+        if self.stalled >= 6 {
+            self.rescan(p);
+            s.say("ดันทอง -> หมุดนิ่ง พักแล้วเดินออกจากขอบเพื่อตรวจซ้ำ");
+            toward_jump(s, f64::from(p.0), point_for(1 - side(p.0)))?;
+            wait(0.5);
+            return Ok(());
+        }
+        self.previous = Some(p);
+        toward_jump(s, p.0 as f64, target)?;
+        wait(0.25);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct JumpCheck {
+    launch_pin: Option<Point>,
+    pending: Option<(Point, bool)>,
+    failures: u8,
+    last_target: f64,
+    missing: u8,
+    sample: Option<i32>,
+    stable: u8,
+}
+
+impl JumpCheck {
+    fn upper_pad(&self, x: i32) -> f64 {
+        // The four inner ledges are too low. Use the raised outer steps,
+        // keeping all retries on the same side of the central gap.
+        let left = [66., 59., 73.][usize::from(self.failures.min(2))];
+        if side(x) == 0 { left } else { 353. - left }
+    }
+    fn target(&self, x: f64) -> f64 {
+        match self.failures {
+            0 => nearest_jump(x),
+            1 => self.last_target + if self.last_target < 175. { 16. } else { -16. },
+            2 => {
+                if self.last_target < 175. {
+                    JUMP_POINTS[1]
+                } else {
+                    JUMP_POINTS[0]
+                }
+            }
+            _ => nearest_jump(x),
+        }
+    }
+    fn check(&mut self, marker: Option<Point>) -> Option<&'static str> {
+        let (before, up) = self.pending?;
+        let Some(after) = marker else {
+            self.stable = 0;
+            self.missing += 1;
+            if self.missing >= 12 {
+                self.pending = None;
+                self.sample = None;
+                self.failures = 3;
+            }
+            return Some("รออ่านหมุดหลังโดด");
+        };
+        self.missing = 0;
+        if self.sample.is_none_or(|y| (y - after.1).abs() > 3) {
+            self.sample = Some(after.1);
+            self.stable = 0;
+        }
+        self.stable += 1;
+        if self.stable < 4 {
+            return Some("รอยืนยันลงพื้น 4 ภาพ");
+        }
+        self.sample = None;
+        self.stable = 0;
+        self.pending = None;
+        let progress = if up {
+            before.1 - after.1
+        } else {
+            after.1 - before.1
+        };
+        if progress >= 13 && floor_band(before.1) != floor_band(after.1) {
+            self.failures = 0;
+            Some("ยืนยันเปลี่ยนชั้นจากหมุดแล้ว")
+        } else {
+            self.failures += 1;
+            Some("ยังไม่ยืนยันการเปลี่ยนชั้น -> ปรับจุดโดด")
+        }
+    }
+    fn launch_plan(&self, marker: Point, up: bool) -> (f64, f64) {
+        let band = floor_band(marker.1);
+        // The last split floor has short ledges. The outer stairs exist only on band 1.
+        if band == 4 {
+            let retry = usize::from(self.failures.min(2));
+            return ([JUMP_POINTS, [134., 219.], [144., 209.]][retry][side(marker.0)], 4.);
+        }
+        if up && band == 1 {
+            return (self.upper_pad(marker.0), 4.);
+        }
+        let target = if band == 0 && self.failures == 0 {
+            BOTTOM_PADS[side(marker.0)]
+        } else if self.failures == 0 && band <= 4 {
+            point_for(side(marker.0))
+        } else {
+            self.target(marker.0 as f64)
+        };
+        (target, JUMP_TOLERANCE)
+    }
+    fn attempt(&mut self, s: &Screen, marker: Point, up: bool) -> Result<()> {
+        let (target, margin) = self.launch_plan(marker, up);
+        if !toward_jump_with_margin(s, marker.0 as f64, target, margin)? {
+            self.launch_pin = None;
+            // Recheck enemies after moving, before committing to the jump.
+            wait(0.3);
+            return Ok(());
+        }
+        if self.launch_pin.is_some_and(|p| {
+            (p.0 - marker.0).abs() <= 4 && (p.1 - marker.1).abs() <= 3
+        }) {
+            self.launch_pin = None;
+            self.last_target = target;
+            self.pending = Some((marker, up));
+            jump(s, up)?;
+        } else {
+            self.launch_pin = Some(marker);
+            wait(0.2);
+        }
+        Ok(())
+    }
+}
+
+pub fn inspect_original(v: &Templates, f: &Frame) -> Result<serde_json::Value> {
+    let obs = original::detect(v, f, None)?;
+    Ok(
+        serde_json::json!({"mobs":obs.mobs,"player":obs.player,"x":original::marker(v,f),"cleared":obs.cleared,"in_gold":on_gold_map(v,f)}),
+    )
+}
+
+pub fn inspect(v: &Templates, frame: &Frame, tracker: &mut Tracker) -> Result<serde_json::Value> {
+    if revival(v, frame) {
+        return Ok(serde_json::json!({"lowest":lowest_open(v,frame)}));
+    }
+    let mut obs = observe(v, frame, tracker.last)?;
+    let raw = obs.player;
+    if on_gold_map(v, frame) {
+        tracker.update(v, frame, &mut obs)?;
+    } else {
+        *tracker = Tracker::default();
+    }
+
+    Ok(
+        serde_json::json!({"expanded":expanded(v,frame),"plus":v.find(frame,"gold/map_plus",MAP_TOGGLE,0.90,true),"mobs": obs.mobs, "player": obs.player, "pin":obs.marker,"raw":raw,"map_x": obs.marker.map(|p|p.0), "cleared": obs.cleared,
+            "gold_hud": gold_field(v, frame), "hp_ratio": hp_ratio(v, frame)}),
+    )
+}
+
+fn save_look(root: &Path, s: &Screen, mut frame: Frame, obs: &Observation) -> Result<()> {
+    let mut mark = |(x, y): Point, color: [u8; 3], radius: i32| {
+        for dx in -radius..=radius {
+            for dy in -radius..=radius {
+                if dx.abs() != radius && dy.abs() != radius {
+                    continue;
+                }
+                let (px, py) = (x + dx, y + dy);
+                if px >= 0 && py >= 0 && px < frame.width as i32 && py < frame.height as i32 {
+                    let i = (py as usize * frame.width as usize + px as usize) * 3;
+                    frame.bgr[i..i + 3].copy_from_slice(&color);
+                }
+            }
+        }
+    };
+    for &mob in &obs.mobs {
+        mark(mob, [0, 255, 0], 14);
+    }
+    if let Some(p) = obs.player {
+        mark(p, [255, 0, 255], 16);
+    }
+    let folder = root.join("shots");
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join(format!("gold_look_{}.png", s.device.info.index));
+    frame.save_png(&path)?;
+    s.say(format!(
+        "ดันทอง -> มอน {} ตัว, ผู้เล่น {:?}, หมุด {:?}, HUD {}, HP {:.1}%; ภาพ {}",
+        obs.mobs.len(),
+        obs.player,
+        obs.marker.map(|p| f64::from(p.0)),
+        s.in_field(&frame) || gold_field(s.v, &frame),
+        hp_ratio(s.v, &frame) * 100.,
+        path.display()
+    ));
+    Ok(())
+}
+
+fn attack(s: &Screen, skill: &mut usize) -> Result<()> {
+    s.tap(SKILLS[*skill])?;
+    *skill = (*skill + 1) % SKILLS.len();
+    Ok(())
+}
+
+fn nearest_jump(position: f64) -> f64 {
+    if (position - JUMP_POINTS[0]).abs() <= (position - JUMP_POINTS[1]).abs() {
+        JUMP_POINTS[0]
+    } else {
+        JUMP_POINTS[1]
+    }
+}
+
+fn toward_jump(s: &Screen, position: f64, target: f64) -> Result<bool> {
+    toward_jump_with_margin(s, position, target, JUMP_TOLERANCE)
+}
+
+fn toward_jump_with_margin(s: &Screen, position: f64, target: f64, margin: f64) -> Result<bool> {
+    let difference = target - position;
+    if difference.abs() <= margin {
+        return Ok(true);
+    }
+    let direction = if difference > 0. { 1 } else { -1 };
+    let pulse = Duration::from_secs_f64((difference.abs() / MAP_SPEED).min(0.5));
+    s.device.joystick_taps(
+        JOY,
+        (JOY.0 + direction * REACH, JOY.1),
+        Duration::ZERO,
+        &[],
+        pulse,
+    )?;
+    Ok(false)
+}
+
+fn jump(s: &Screen, up: bool) -> Result<()> {
+    if up {
+        s.device.tap(HOP.0, HOP.1, Duration::from_millis(50))?;
+        // Start the second jump 400 ms after the first press (50 ms held).
+        wait(0.35);
+        s.device.tap(HOP.0, HOP.1, Duration::from_millis(50))?;
+    } else {
+        s.device.joystick_taps(
+            JOY,
+            (JOY.0, JOY.1 + REACH),
+            Duration::from_millis(250),
+            &[HOP],
+            Duration::from_millis(255),
+        )?;
+    }
+    wait(JUMP_SETTLE);
+    Ok(())
+}
+
+fn on_gold_map(v: &Templates, f: &Frame) -> bool {
+    let title = (65, 125, 1580, 1830);
+    if v.find(f, "gold/map_name", title, 0.88, true).is_some() {
+        return true;
+    }
+    let exit = v.find(f, "gold/inside_exit", (0, 82, 1660, 1785), 0.90, false).is_some();
+    // The exit icon can disappear during combat. Require the HUD and
+    // overlapping title and floor labels when the exit is hidden.
+    let name = v.find(f, "gold/map_name", title, 0.82, true);
+    ["gold/map_one", "gold/map_two"].iter().any(|key| {
+        let Some((x, y)) = v.find(f, key, title, if exit { 0.76 } else { 0.81 }, true) else {
+            return false;
+        };
+        exit || (name.is_some_and(|(tx, ty)| (tx - x).abs() <= 20 && (ty - y).abs() <= 5)
+            && gold_field(v, f))
+    })
+}
+fn directory(v: &Templates, f: &Frame) -> bool {
+    v.find(f, "gold/dungeon_header", (0, 115, 90, 355), 0.91, true)
+        .is_some()
+}
+fn revival(v: &Templates, f: &Frame) -> bool {
+    directory(v, f)
+        && v.find(f, "gold/revival_heading", (125, 235, 395, 857), 0.9, true)
+            .is_some()
+}
+
+fn confirm_entry(v: &Templates, f: &Frame) -> Option<Point> {
+    v.find(
+        f,
+        "gold/confirm_question",
+        (506, 583, 770, 1150),
+        0.95,
+        true,
+    )?;
+    v.find(f, "gold/confirm_title", (461, 525, 832, 1090), 0.94, true)?;
+    v.find(f, "gold/confirm_button", (660, 764, 990, 1270), 0.94, false)
+}
+
+// The game can shift the entire list vertically. Locate each label before
+// checking its padlock, background and selected outline on this screen.
+fn lowest_open(v: &Templates, f: &Frame) -> Option<(usize, Point, bool)> {
+    if !revival(v, f) {
+        return None;
+    }
+    let mut target = None;
+    let mut locked = false;
+    for i in 0..4 {
+        let top = 118 + i * 204;
+        let (_, y) = v.find(
+            f,
+            "gold/floor_label",
+            (top, top + 116, 876, 1080),
+            0.87,
+            true,
+        )?;
+        let r = (y - 24, y + 112, 1068, 1210);
+        if v.find(f, "gold/floor_lock", r, 0.91, true).is_some() {
+            locked = true;
+            continue;
+        }
+        if locked || v.find(f, "gold/floor_free", r, 0.84, true).is_none() {
+            return None;
+        }
+        let active = v
+            .find(
+                f,
+                "gold/floor_border",
+                (y - 38, y + 146, 850, 907),
+                0.86,
+                false,
+            )
+            .is_some();
+        target = Some(((i + 1) as usize, (1020, y + 47), active));
+    }
+    target
+}
+
+fn enter_gold(s: &Screen, mut frame: Frame, stop: Option<&Path>, preview: bool) -> Result<bool> {
+    let mut target = None;
+    let mut checked = None;
+    let mut requested = false;
+    let mut opened = false;
+    let mut picked = false;
+    let mut tapped_menu = false;
+    let start = Instant::now();
+    while start.elapsed().as_secs() < 15 {
+        if stopped(stop) {
+            return Ok(false);
+        }
+        if on_gold_map(s.v, &frame) || dungeon_cleared(&frame) {
+            return Ok(true);
+        }
+        if let Some(p) = confirm_entry(s.v, &frame) {
+            if stopped(stop) {
+                return Ok(false);
+            }
+            let (floor, title) = target
+                .as_ref()
+                .context("ดันทอง -> หน้ายืนยันเดิม กรุณายกเลิกแล้วเริ่มอีกครั้ง")?;
+            ensure!(
+                s.v.find(
+                    &frame,
+                    "gold/confirm_gold",
+                    (457, 534, 798, 1100),
+                    0.92,
+                    true
+                )
+                .is_some()
+                    && s.v
+                        .best(&frame, title, (160, 301, 1445, 1900), true)
+                        .is_some_and(|(score, _)| score > 0.90),
+                "ดันทอง -> ชื่อดันในหน้าต่างไม่ตรงกับรายการที่เลือก"
+            );
+            if *floor <= 2 {
+                let digit = if *floor == 1 {
+                    "gold/confirm_one"
+                } else {
+                    "gold/confirm_two"
+                };
+                ensure!(
+                    s.v.find(&frame, digit, (466, 531, 1018, 1080), 0.92, true)
+                        .is_some(),
+                    "ดันทอง -> เลขชั้นไม่ตรง"
+                );
+            }
+            if preview {
+                s.say(format!("ทดสอบเลือกชั้น {floor} -> หยุดก่อนยืนยัน"));
+                return Ok(false);
+            }
+            s.say(format!("ดันทอง -> ยืนยันเข้าดันเจี้ยนทอง {floor}"));
+            s.tap(p)?;
+            let arrived = s.poll(40., 0.35, |f| {
+                (stopped(stop) || on_gold_map(s.v, f)).then_some(())
+            })?;
+            if stopped(stop) {
+                return Ok(false);
+            }
+            ensure!(arrived.is_some(), "ดันทอง -> ยังไม่พบชื่อแผนที่หลังยืนยัน");
+            return Ok(true);
+        }
+        if requested {
+            wait(0.3);
+            frame = s.ensure_landscape()?;
+            continue;
+        }
+        if directory(s.v, &frame) {
+            if !picked {
+                if let Some(p) =
+                    s.v.find(&frame, "gold/revival_tab", (240, 600, 0, 340), 0.90, true)
+                {
+                    s.say("ดันทอง -> เลือกดันเจี้ยนทองฟื้นคืนชีพ");
+                    s.tap(p)?;
+                    picked = true;
+                }
+            } else if revival(s.v, &frame) {
+                let Some((floor, point, active)) = lowest_open(s.v, &frame) else {
+                    checked = None;
+                    wait(0.35);
+                    frame = s.ensure_landscape()?;
+                    continue;
+                };
+                if !active {
+                    if checked != Some(floor) && !stopped(stop) {
+                        s.say(format!("ดันทอง -> เลือกแถวล่างสุดที่ปลดล็อก ชั้น {floor}"));
+                        s.tap(point)?;
+                        checked = Some(floor);
+                    }
+                    wait(0.35);
+                    frame = s.ensure_landscape()?;
+                    continue;
+                }
+                if checked != Some(floor) {
+                    checked = Some(floor);
+                    wait(0.35);
+                    frame = s.ensure_landscape()?;
+                    continue;
+                }
+                if let Some(p) =
+                    s.v.find(&frame, "gold/enter", (883, 1010, 1470, 1880), 0.94, false)
+                {
+                    if stopped(stop) {
+                        return Ok(false);
+                    }
+                    target = Some((floor, crop(&frame, (175, 290, 1480, 1880))));
+                    s.say(format!("ดันทอง -> ตรวจกรอบเลือกชั้น {floor} แล้ว กดเข้า"));
+                    s.tap(p)?;
+                    requested = true;
+                }
+            }
+        } else if !opened {
+            if let Some(p) = s.v.find(
+                &frame,
+                "gold/menu_dungeon",
+                (345, 475, 1750, 1919),
+                0.89,
+                true,
+            ) {
+                s.say("ดันทอง -> เปิดดันเจี้ยน");
+                s.tap(p)?;
+                opened = true;
+            } else if !tapped_menu && s.in_field(&frame) {
+                if let Some(p) =
+                    s.v.find(&frame, "battle/menu", (0, 90, 1830, 1919), 0.90, true)
+                {
+                    s.say("ดันทอง -> เปิดเมนูสามขีด");
+                    s.tap(p)?;
+                    tapped_menu = true;
+                }
+            }
+        }
+        wait(0.5);
+        frame = s.ensure_landscape()?;
+    }
+    bail!("ดันทอง -> ไม่พบเมนูหรือปุ่มเข้าดันเจี้ยนทองฟื้นคืนชีพที่พร้อมใช้งาน")
+}
+
+// Perform one floor transition in the current dungeon, without combat or entry.
+pub fn test_jump(s: &Screen, down: bool, left: bool) -> Result<u64> {
+    expand_map(s, None)?;
+    let read = || -> Result<Point> {
+        let f = s.ensure_landscape()?;
+        ensure!(
+            on_gold_map(s.v, &f) && expanded(s.v, &f) && hp_ratio(s.v, &f) > 0.20,
+            "ตรวจสนามหรือ HP ไม่ผ่าน"
+        );
+        map_pin(s.v, &f).context("หมุดไม่ชัด")
+    };
+    let start = read()?;
+    let (target, margin) = if floor_band(start.1) == 4 {
+        JumpCheck::default().launch_plan(start, !down)
+    } else if left {
+        (JUMP_POINTS[0], JUMP_TOLERANCE)
+    } else {
+        (nearest_jump(start.0 as f64), JUMP_TOLERANCE)
+    };
+    for _ in 0..6 {
+        let pin = read()?;
+        s.say(format!("หมุดก่อนโดด {pin:?}"));
+        ensure!((pin.1 - start.1).abs() < 5, "ชั้นเปลี่ยนแล้ว");
+        if toward_jump_with_margin(s, pin.0 as f64, target, margin)? {
+            jump(s, !down)?;
+            let mut landed = None;
+            for _ in 0..4 {
+                let p = read()?;
+                s.say(format!("หมุดหลังโดด {p:?}"));
+                if let Some(last) = landed {
+                    ensure!(i32::abs(last - p.1) <= 3, "ยังไม่ยืนบนพื้น");
+                }
+                landed = Some(p.1);
+                wait(0.25);
+            }
+            let dy = landed.context("ยังไม่เห็นพื้น")? - pin.1;
+            ensure!(if down { dy >= 13 } else { dy <= -13 }, "ตกกลับชั้นเดิม");
+            return Ok(1);
+        }
+        wait(0.35);
+    }
+    bail!("ยังไม่ถึงจุดโดด")
+}
+
+pub fn run(
+    root: &Path,
+    s: &Screen,
+    look: bool,
+    minutes: f64,
+    bottom_test: bool,
+    route_test: bool,
+    preview: bool,
+    original_mode: bool,
+    stop_file: Option<&Path>,
+) -> Result<u64> {
+    ensure!(
+        minutes.is_finite() && (0.01..=1440.).contains(&minutes),
+        "เวลาฟาร์มต้องอยู่ระหว่าง 0.01–1440 นาที"
+    );
+    s.v.require(&["gold/lv_prefix"])?;
+    if look {
+        let frame = s.ensure_landscape()?;
+        let obs = if original_mode {
+            original::detect(s.v, &frame, None)?
+        } else {
+            observe(s.v, &frame, None)?
+        };
+        save_look(root, s, frame, &obs)?;
+        return Ok(0);
+    }
+    s.v.require(&[
+        "gold/floor_label",
+        "gold/floor_border",
+        "gold/floor_free",
+        "gold/floor_lock",
+        "gold/confirm_gold",
+        "gold/confirm_one",
+        "gold/confirm_two",
+    ])?;
+    s.say("ฟาร์มดันทอง -> ตรวจแผนที่ก่อนเริ่ม | MuMu Native Touch");
+    let initial = s.ensure_landscape()?;
+    if route_test {
+        ensure!(
+            !bottom_test && on_gold_map(s.v, &initial),
+            "ทดสอบเส้นทางได้เฉพาะขณะอยู่ในดันทอง"
+        );
+        s.say("ทดสอบเส้นทาง -> หยุดก่อนขึ้นชั้นบนสุด");
+    }
+    if s.rejoin_if_needed(&initial, stop_file)? && stopped(stop_file) {
+        return Ok(0);
+    }
+    if !enter_gold(s, s.ensure_landscape()?, stop_file, preview)? || preview {
+        return Ok(0);
+    }
+    let mut recovery = MapRecovery::default();
+    s.say("ดันทอง -> พร้อมฟาร์ม");
+    let mut hunter = original_mode.then(original::Hunter::default);
+    let finished = |f: &Frame| {
+        if original_mode {
+            original::cleared(f)
+        } else {
+            dungeon_cleared(f)
+        }
+    };
+    if original_mode {
+        s.say("ดันทองต้นฉบับ -> ใช้การล่าแบบ hunter.py | กระโดดคู่ 400 ms");
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(minutes * 60.0);
+    let (mut skill, mut clear_streak) = (0, 0);
+    let mut tracker = Tracker::default();
+    let mut survey = Survey::default();
+    let mut returning = route_test;
+    let mut unread = 0;
+    let mut jumps = JumpCheck::default();
+    let mut lost = 0;
+    let mut missing_frames = 0;
+    let mut clear_anchor = None;
+    let mut last_status = Instant::now() - Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if stop_file.is_some_and(Path::exists) {
+            s.say("ดันทอง -> หยุดและปล่อยจอยแล้ว");
+            return Ok(0);
+        }
+        let frame = s.ensure_landscape()?;
+        if route_test
+            && (!on_gold_map(s.v, &frame)
+                || dungeon_cleared(&frame)
+                || hp_ratio(s.v, &frame) < 0.20)
+        {
+            s.say("ทดสอบเส้นทาง -> หยุดเพราะสนามหรือ HP ไม่พร้อม");
+            return Ok(0);
+        }
+        if s.rejoin_if_needed(&frame, stop_file)? {
+            if stopped(stop_file) {
+                return Ok(0);
+            }
+            if !enter_gold(s, s.ensure_landscape()?, stop_file, false)? {
+                return Ok(0);
+            }
+            recovery = MapRecovery::default();
+            hunter = original_mode.then(original::Hunter::default);
+            tracker = Tracker::default();
+            missing_frames = 0;
+            survey = Survey::default();
+            jumps = JumpCheck::default();
+            clear_streak = 0;
+            lost = 0;
+            s.say("ดันทอง -> รีจอยแล้ว ฟาร์มต่อ");
+            continue;
+        }
+        if finished(&frame) {
+            // A second fresh frame guards against a passing blue combat effect.
+            wait(0.12);
+            let next = s.ensure_landscape()?;
+            if finished(&next) {
+                s.tap(EXIT)?;
+                s.say("ดันทอง -> พบปุ่มออกหลังพิชิตสำเร็จ กดออกแล้ว");
+                return Ok(1);
+            }
+            continue;
+        }
+        // If the HUD disappears or the HP bar empties, keep inputs released.
+        let gold = on_gold_map(s.v, &frame);
+        let hud = s.in_field(&frame) || gold_field(s.v, &frame);
+        let field = gold && hud;
+        let hp = hp_ratio(s.v, &frame);
+        if !field || hp < 0.025 {
+            tracker = Tracker::default();
+            clear_streak = 0;
+            lost += 1;
+            if lost >= 5 {
+                let obs = observe(s.v, &frame, None)?;
+                save_look(root, s, frame, &obs)?;
+                bail!("ดันทอง -> หยุดฟาร์ม: แผนที่ {} HUD {} HP {:.1}%",
+                    gold, hud, hp * 100.);
+            }
+            wait(0.5);
+            continue;
+        }
+        lost = 0;
+        if let Some(hunter) = hunter.as_mut() {
+            let obs = original::detect(s.v, &frame, hunter.previous())?;
+            if stopped(stop_file) {
+                return Ok(0);
+            }
+            let x = original::marker(s.v, &frame);
+            if x.is_none() && (obs.mobs.is_empty() || !expanded(s.v, &frame)) {
+                recovery.retry(root, s, &frame, stop_file)?;
+                continue;
+            }
+            recovery = MapRecovery::default();
+            let Some(message) = hunter.step_live(s, &obs, x, stop_file)? else {
+                let folder = root.join("shots");
+                std::fs::create_dir_all(&folder)?;
+                let path = folder.join(format!("gold_original_clear_{}.png", s.device.info.index));
+                frame.save_png(&path)?;
+                s.say(format!(
+                    "ดันทองต้นฉบับ -> ไม่พบมอน 40 ภาพ หยุดตรวจที่ {}",
+                    path.display()
+                ));
+                return Ok(0);
+            };
+            if last_status.elapsed() >= Duration::from_millis(800) {
+                s.say(format!("ดันทองต้นฉบับ -> {message}"));
+                last_status = Instant::now();
+            }
+            continue;
+        }
+        if !expanded(s.v, &frame) {
+            clear_streak = 0;
+            recovery.retry(root, s, &frame, stop_file)?;
+            continue;
+        }
+        if recovery.since.is_some() {
+            s.say("ดันทอง -> พบแผนที่ขยายอีกครั้ง ฟาร์มต่อ");
+            recovery = MapRecovery::default();
+        }
+        let mut obs = observe(s.v, &frame, tracker.last)?;
+        if tracker.update(s.v, &frame, &mut obs)? {
+            s.say(format!("ดันทอง -> พบผู้เล่นสำรอง {:?} หมุด {:?}", obs.player, obs.marker));
+        }
+        if route_test {
+            let Some(pin) = obs.marker else {
+                unread += 1;
+                ensure!(unread < 6, "ทดสอบเส้นทาง -> อ่านหมุดไม่ได้");
+                wait(0.2);
+                continue;
+            };
+            unread = 0;
+            s.say(format!(
+                "ตรวจเส้นทาง {pin:?} ผู้เล่น {:?} มอน {} ฝั่ง {:?}",
+                obs.player,
+                obs.mobs.len(),
+                survey.seen[floor_band(pin.1)]
+            ));
+            if floor_band(pin.1) >= 3 {
+                s.say("จบทดสอบ -> ถึงขอบเขตชั้นบน");
+                return Ok(0);
+            }
+            if returning && jumps.pending.is_none() {
+                if floor_band(pin.1) == 0 {
+                    returning = false;
+                } else {
+                    jumps.attempt(s, pin, false)?;
+                    wait(0.25);
+                    continue;
+                }
+            }
+        }
+        if bottom_test {
+            if !matches!(obs.marker, Some((_, 70..=78))) || !expanded(s.v, &frame) {
+                s.say("จบทดสอบ -> ยืนยันชั้นล่างไม่ได้");
+                return Ok(0);
+            }
+            if let Some((x, y)) = obs.player {
+                if obs.mobs.iter().any(|&(_, my)| (my - y).abs() <= SAME_FLOOR) {
+                    attack(s, &mut skill)?;
+                }
+                s.say(format!("ทดสอบชั้นล่าง -> ผู้เล่น {x},{y} หมุด {:?}", obs.marker));
+            }
+            wait(0.65);
+            continue;
+        }
+        if let Some(status) = jumps.check(obs.marker) {
+            if jumps.pending.is_none() {
+                tracker = Tracker::default();
+                if let Some(pin) = obs.marker.filter(|_| jumps.failures == 0) {
+                    survey.landed(pin);
+                }
+            }
+            clear_streak = 0;
+            s.say(format!("ดันทอง -> {status}"));
+            if jumps.failures >= 3 {
+                let Some(pin) = obs.marker else {
+                    // No movement until the map marker is visible again.
+                    jumps = JumpCheck::default();
+                    survey = Survey::default();
+                    wait(0.5);
+                    continue;
+                };
+                survey = Survey::default();
+                jumps = JumpCheck::default();
+                s.say(format!("ดันทอง -> โดดพลาด 3 ครั้ง เดินตรวจมอนใหม่ทั้งสองฝั่งจาก {pin:?}"));
+            }
+            wait(0.2);
+            continue;
+        }
+        // No player label is needed to search an empty floor with a valid map pin.
+        if needs_name(&obs) {
+            missing_frames = (missing_frames + 1).min(30);
+            if clear_streak > 0 && can_pause_clear(&obs, clear_anchor, missing_frames) {
+                if missing_frames == 1 && last_status.elapsed() >= Duration::from_millis(800) {
+                    s.say(format!(
+                        "ดันทอง -> ชื่อถูกบัง หมุดนิ่ง พักตรวจ {clear_streak}/{CLEAR_FRAMES}"
+                    ));
+                    last_status = Instant::now();
+                }
+                wait(0.22);
+                continue;
+            }
+            clear_streak = 0;
+            clear_anchor = None;
+            if missing_frames == 30 {
+                // The map is still usable even if an effect obscures the name.
+                // Walk only to the nearest known launch point on this ledge;
+                // rescan after moving rather than jumping on a guessed position.
+                if let Some((x, _)) = obs.marker.filter(|_| expanded(s.v, &frame)) {
+                    let target = nearest_jump(f64::from(x));
+                    if (f64::from(x) - target).abs() > JUMP_TOLERANCE {
+                        toward_jump(s, f64::from(x), target)?;
+                        tracker = Tracker::default();
+                        missing_frames = 0;
+                        wait(0.35);
+                        continue;
+                    }
+                }
+                if last_status.elapsed() >= Duration::from_secs(10) {
+                    s.say("ดันทอง -> รอป้ายตัวละคร สแกนซ้ำ");
+                    last_status = Instant::now();
+                }
+                wait(0.5);
+                continue;
+            }
+            if missing_frames == 3 {
+                s.say("ดันทอง -> พักจอยและค้นหาตัวละครใหม่");
+                save_look(root, s, frame, &obs)?;
+            }
+            wait(0.22);
+            continue;
+        };
+        missing_frames = 0;
+        // With no labels there are no relative distances to compute.
+        let (mx, my) = obs.player.unwrap_or_default();
+        let mut same: Vec<Point> = obs
+            .mobs
+            .iter()
+            .copied()
+            .filter(|&(_, y)| (y - my).abs() <= SAME_FLOOR)
+            .collect();
+        if clear_streak == 0 {
+            clear_anchor = None;
+        }
+        if let Some(pin) = obs.marker {
+            if !same.is_empty() && same.iter().all(|&(x, _)| survey.across(pin, x - mx)) {
+                clear_streak = if clear_anchor.take().is_some() { 1 } else { clear_streak + 1 };
+                if clear_streak >= 3 {
+                    let dest = 1 - side(pin.0);
+                    survey.seen[floor_band(pin.1)][side(pin.0)] = true;
+                    survey.cross_to = Some(dest);
+                    survey.seen[floor_band(pin.1)][dest] = false;
+                    jumps.attempt(s, pin, false)?;
+                    s.say(format!("ดันทอง -> มอนอยู่อีกฝั่ง ลงข้ามไป X={}", point_for(dest)));
+                    if jumps.pending.is_some() {
+                        clear_streak = 0;
+                    }
+                }
+                wait(0.2);
+                continue;
+            }
+            same.retain(|&(x, _)| !survey.across(pin, x - mx));
+        }
+        let message = if let Some((cx, _)) =
+            same.iter().copied().min_by_key(|&(x, _)| (x - mx).abs())
+        {
+            clear_streak = 0;
+            clear_anchor = None;
+            if let Some(pin) = obs.marker {
+                survey.rescan(pin);
+                jumps.launch_pin = None;
+                jumps.failures = 0;
+            }
+            survey.previous = None;
+            survey.stalled = 0;
+            if let Some(position) = obs.marker.map(|p| f64::from(p.0)) {
+                let mob_map = position + f64::from(cx - mx) / MAP_SCALE;
+                let target = if (cx - mx).abs() <= 160 {
+                    position
+                } else if obs.marker.is_some_and(|p| floor_band(p.1) == 0) {
+                    mob_map.clamp(BOTTOM_SWEEP[0], BOTTOM_SWEEP[1])
+                } else if obs.marker.is_some_and(|p| floor_band(p.1) == 4) {
+                    if side(position as i32) == 0 {
+                        mob_map.clamp(130., 148.)
+                    } else {
+                        mob_map.clamp(205., 223.)
+                    }
+                } else if obs.marker.is_some_and(|p| floor_band(p.1) == 1) {
+                    if side(position as i32) == 0 {
+                        mob_map.clamp(70., LEFT)
+                    } else {
+                        mob_map.clamp(RIGHT, 280.)
+                    }
+                } else {
+                    mob_map.clamp(70., 280.)
+                };
+                let ready = toward_jump(s, position, target)?;
+                attack(s, &mut skill)?;
+                format!(
+                    "{} จุดโดด {target} | มอนชั้นนี้ {} ตัว",
+                    if ready {
+                        "ยืนตีที่"
+                    } else {
+                        "เดินเข้าจุดและตี"
+                    },
+                    same.len()
+                )
+            } else {
+                attack(s, &mut skill)?;
+                format!("อ่านหมุดไม่ได้ -> ยืนตี {} ตัว", same.len())
+            }
+        } else {
+            clear_anchor = obs.marker.zip(obs.player.map(|(_, y)| y));
+            clear_streak += 1;
+            wait(0.16);
+            if clear_streak < CLEAR_FRAMES {
+                format!(
+                    "ตรวจมอนชั้นเดิม {clear_streak}/{CLEAR_FRAMES} หมุด {:?} ผู้เล่น {:?} มอนรวม {}",
+                    obs.marker,
+                    obs.player,
+                    obs.mobs.len()
+                )
+            } else if let Some(pin) = obs.marker.filter(|_| expanded(s.v, &frame)) {
+                let above = obs.mobs.is_empty() || obs.mobs.iter().any(|&(_, y)| y < my - SAME_FLOOR);
+                if let Some(target) = survey.next_step(pin, above) {
+                    clear_streak = 0;
+                    if matches!(floor_band(pin.1), 1 | 4) && side(pin.0) != side(target as i32) {
+                        survey.cross_to = Some(side(target as i32));
+                        jumps.attempt(s, pin, false)?;
+                        "ชั้นกลางมีช่องว่าง -> ลงไปข้ามอีกฝั่ง".into()
+                    } else {
+                        survey.walk(s, pin, target)?;
+                        format!("เดินตรวจมอนอีกฝั่ง ไปที่ X={target}")
+                    }
+                } else {
+                    let band = floor_band(pin.1);
+                    let up = band == 0
+                        || (band < 5 && (survey.cross_to.is_some() || above));
+                    if route_test && floor_band(pin.1) == 2 {
+                        s.say("จบทดสอบ -> ตรวจครบทั้งสองฝั่งก่อนชั้นบนสุดแล้ว");
+                        return Ok(1);
+                    }
+                    jumps.attempt(s, pin, up)?;
+                    if jumps.pending.is_some() {
+                        clear_streak = 0;
+                        format!("ตรวจครบสองฝั่ง -> โดด{}จากหมุด {pin:?}", if up { "ขึ้น" } else { "ลง" })
+                    } else {
+                        format!("เดินเข้าจุดโดดและตรวจมอนซ้ำ หมุด {pin:?}")
+                    }
+                }
+            } else {
+                clear_streak = 0;
+                wait(0.25);
+                "รออ่านแผนที่ขยาย".into()
+            }
+        };
+        if last_status.elapsed() >= Duration::from_millis(800) {
+            s.say(format!("ดันทอง -> {message}"));
+            last_status = Instant::now();
+        }
+    }
+    s.say("ดันทอง -> ครบเวลาที่กำหนด หยุดฟาร์ม");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closing_matches_reference_at_edges_and_gaps() {
+        let (w, h) = (97usize, 13usize);
+        let mut mask = vec![0u8; w * h];
+        for (i, p) in mask.iter_mut().enumerate() {
+            if i % 53 == 0 || i % 79 == 0 {
+                *p = 255;
+            }
+        }
+        let mut reference = mask.clone();
+        for dilate in [true, false] {
+            let mut next = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut val = if dilate { 0 } else { 255 };
+                    for row in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                        for col in x.saturating_sub(12)..=(x + 12).min(w - 1) {
+                            let p = reference[row * w + col];
+                            val = if dilate { val | p } else { val & p };
+                        }
+                    }
+                    next[y * w + x] = val;
+                }
+            }
+            reference = next;
+        }
+        assert_eq!(join_text(&mask, w), reference);
+    }
+
+    #[test]
+    fn level_markers_cross_search_boundaries() -> Result<()> {
+        let v = Templates::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("templates"))?;
+        for key in ["gold/lv_native", "gold/lv_prefix"] {
+            let t = v.get(key).unwrap();
+            let mut f = Frame {
+                width: 1920,
+                height: 1080,
+                bgr: vec![0; 1920 * 1080 * 3],
+            };
+            let points = [
+                (560, 178),
+                (1200, 179),
+                (120, 308),
+                (1600, 309),
+                (1680, 618),
+                (1100, 619),
+                (1330, 1000),
+            ];
+            for (x, y) in points {
+                for (dy, row) in t.bgr.chunks_exact(t.width as usize * 3).enumerate() {
+                    let start = ((y + dy) * 1920 + x) * 3;
+                    f.bgr[start..start + row.len()].copy_from_slice(row);
+                }
+            }
+            let mut actual = level_hits(&v, &f, t, 0.98)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>();
+            let mut expected = v
+                .hits_with_mode(&f, t, WHOLE, 0.98, true)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(expected.len(), points.len());
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_name_only_pauses_at_a_stationary_pin_with_distant_mobs() {
+        let anchor = Some(((146, -47), 389));
+        let mut obs = Observation {
+            player: None,
+            marker: Some((146, -47)),
+            mobs: vec![(1364, 202)],
+            cleared: false,
+        };
+        assert!(can_pause_clear(&obs, anchor, 1));
+        assert!(can_pause_clear(&obs, anchor, 3));
+        assert!(!can_pause_clear(&obs, anchor, 4));
+        assert!(!can_pause_clear(&obs, None, 1));
+        obs.marker = Some((146, -12));
+        assert!(!can_pause_clear(&obs, anchor, 1));
+        obs.marker = Some((154, -47));
+        assert!(!can_pause_clear(&obs, anchor, 1));
+        obs.marker = None;
+        assert!(!can_pause_clear(&obs, anchor, 1));
+        obs.marker = Some((146, -47));
+        obs.mobs.push((1020, 396));
+        assert!(!can_pause_clear(&obs, anchor, 1));
+    }
+
+    #[test]
+    fn empty_scene_can_use_pin_without_name() {
+        let mut obs = Observation {
+            player: None,
+            mobs: vec![],
+            marker: Some((142, 72)),
+            cleared: false,
+        };
+        assert!(!needs_name(&obs));
+        assert!((nearest_jump(142.0) - 142.0).abs() <= JUMP_TOLERANCE);
+        obs.mobs.push((900, 760));
+        assert!(needs_name(&obs));
+        obs.mobs.clear();
+        obs.marker = None;
+        assert!(needs_name(&obs));
+    }
+
+    #[test]
+    fn airborne_then_back_on_starting_floor() {
+        let mut state = JumpCheck {
+            pending: Some(((208, 43), true)),
+            ..Default::default()
+        };
+        for y in [12, 11, 12, 43, 43, 43] {
+            state.check(Some((208, y)));
+            assert!(state.pending.is_some());
+        }
+        state.check(Some((208, 43)));
+        assert_eq!(state.failures, 1);
+        assert!(state.pending.is_none());
+    }
+    #[test]
+    fn mob_across_middle_gap() {
+        let survey = Survey::default();
+        assert!(survey.across((148, 42), 1118 - 769));
+        assert!(survey.across((208, 43), 760 - 1151));
+        assert!(!survey.across((148, 42), 622 - 769));
+        assert!(!survey.across((148, 72), 1118 - 769));
+    }
+    #[test]
+    fn bottom_sweep_requires_both_ends_on_every_visit() {
+        let mut r = Survey::default();
+        assert_eq!(r.scan((145, 72)), Some(BOTTOM_SWEEP[0]));
+        assert_eq!(r.scan((98, 71)), Some(BOTTOM_SWEEP[1]));
+        assert_eq!(r.scan((208, 71)), Some(BOTTOM_SWEEP[1]));
+        assert_eq!(r.scan((253, 69)), None);
+        r.rescan((236, 69));
+        assert_eq!(r.scan((236, 69)), Some(BOTTOM_SWEEP[1]));
+        assert_eq!(r.scan((253, 69)), Some(BOTTOM_SWEEP[0]));
+    }
+    #[test]
+    fn last_split_floor_keeps_both_routes_on_their_own_ledge() {
+        for (x, lo, hi) in [(144, 130., 148.), (208, 205., 223.)] {
+            for failures in 0..=3 {
+                let jumps = JumpCheck { failures, ..Default::default() };
+                for up in [true, false] {
+                    let (target, margin) = jumps.launch_plan((x, -76), up);
+                    assert!(target - margin >= lo && target + margin <= hi);
+                    if failures == 0 {
+                        assert_eq!(target, JUMP_POINTS[side(x)]);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn split_jump_retry_stays_on_the_reachable_ledge() {
+        let mut jumps = JumpCheck::default();
+        for misses in 0..3 {
+            jumps.failures = misses;
+            assert!((57.0..=75.0).contains(&jumps.upper_pad(134)));
+            assert!((278.0..=296.0).contains(&jumps.upper_pad(215)));
+        }
+        jumps.pending = Some(((66, 28), true));
+        for y in [-1, 0, 0, 0] {
+            jumps.check(Some((66, y)));
+        }
+        assert_eq!(jumps.failures, 0);
+        assert!(jumps.pending.is_none());
+    }
+    #[test]
+    fn upper_enemy_does_not_send_hunter_back_to_bottom() {
+        let mut r = Survey::default();
+        // Screen 9: player at y=549, only two mobs at y=207 and 144.
+        assert_eq!(r.next_step((134, 42), true), None);
+        assert_eq!(r.cross_to, None);
+        assert_eq!(r.next_step((222, 43), true), None);
+        assert_eq!(r.next_step((172, 71), true), Some(BOTTOM_SWEEP[0]));
+    }
+    #[test]
+    fn survey_split_ledge() {
+        let mut r = Survey::default();
+        assert_eq!(r.scan((208, 43)), Some(LEFT));
+        r.cross_to = Some(0);
+        assert_eq!(r.scan((208, 71)), Some(BOTTOM_SWEEP[1]));
+        assert_eq!(r.scan((253, 71)), Some(BOTTOM_SWEEP[0]));
+        assert_eq!(r.scan((98, 71)), None);
+        assert_eq!(r.cross_to, Some(0));
+        assert_eq!(r.scan((145, 71)), None);
+        assert_eq!(r.scan((128, 71)), None);
+        assert_eq!(r.cross_to, Some(0));
+        r.landed((145, 42));
+        assert_eq!(r.scan((145, 42)), None);
+        assert_eq!(r.cross_to, None);
+    }
+    #[test]
+    fn missing_marker_can_recover_without_a_pending_jump() {
+        let mut jumps = JumpCheck {
+            pending: Some(((146, 72), true)),
+            ..Default::default()
+        };
+        for _ in 0..12 {
+            jumps.check(None);
+        }
+        assert!(jumps.pending.is_none());
+        assert_eq!(jumps.failures, 3);
+    }
+    #[test]
+    fn verify_direction_and_reposition() {
+        let mut state = JumpCheck {
+            pending: Some(((140, 74), true)),
+            last_target: 139.9,
+            ..Default::default()
+        };
+        state.check(None);
+        assert!(state.pending.is_some());
+        for _ in 0..4 {
+            state.check(Some((140, 73)));
+        }
+        assert_eq!(state.failures, 1);
+        assert!((state.target(140.) - 140.).abs() > JUMP_TOLERANCE);
+        state.pending = Some(((148, 74), true));
+        for _ in 0..4 {
+            state.check(Some((148, 90)));
+        }
+        assert_eq!(state.target(148.), 214.);
+        state.pending = Some(((214, 74), true));
+        for _ in 0..4 {
+            state.check(Some((214, 43)));
+        }
+        assert_eq!(state.failures, 0);
+        state.pending = Some(((214, 43), false));
+        for _ in 0..4 {
+            state.check(Some((214, 74)));
+        }
+        assert_eq!(state.failures, 0);
+    }
+}

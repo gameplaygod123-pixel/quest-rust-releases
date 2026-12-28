@@ -1,0 +1,28 @@
+{
+  "_comment": "ตั้งค่าบอทขายผนึกวิญญาณ — เติม 'price' (ราคาขาย/ชิ้น เป็นทอง) ของแต่ละแบบ แล้วเซฟ",
+  "_note_ราคา": "ราคาต่ำสุดของตลาด = 1000 ทอง | ค่าธรรมเนียม 5% | price ต้อง >= 1000 ถึงจะขาย",
+  "_note_template": "'template' ต้องตรงกับชื่อไฟล์ใน templates/ผนึกวิณญาณเต็ม/ (ห้ามแก้)",
+
+  "items": [
+    { "template": "กระจกปิดผนึก", "name": "กระจกปิดผนึก", "price": 55000, "enabled": true },
+    { "template": "ประคำปิดผนึก", "name": "ประคำปิดผนึก", "price": 83000, "enabled": true },
+    { "template": "สร้อยปิดผนึก", "name": "สร้อยปิดผนึก", "price": 30000, "enabled": true },
+    { "template": "กล่องปิดผนึก", "name": "กล่องปิดผนึก", "price": 8000, "enabled": true },
+    { "template": "แหวนปิดผนึก", "name": "แหวนปิดผนึก", "price": 15000, "enabled": true }
+  ],
+
+  "detect": {
+    "match_threshold": 0.78,
+    "full_purple_ratio": 0.12,
+    "scale": 1.0
+  },
+
+  "sell": {
+    "currency": "ทอง",
+    "min_price": 1000,
+    "fee_percent": 5,
+    "confirm_sell": true,
+    "delay_between_actions_sec": 0.8,
+    "max_per_run": 20
+  }
+}

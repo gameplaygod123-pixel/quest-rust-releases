@@ -1,0 +1,1038 @@
+//! Native egui dashboard. Each running emulator owns its own CLI worker.
+use crate::{
+    mumu::{self, InstanceInfo},
+    update,
+};
+use anyhow::{anyhow, Result};
+use eframe::egui::{self, Color32, FontId, RichText, Vec2};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::{BufRead, BufReader},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const HIDDEN: u32 = 0x08000000;
+const GREEN: Color32 = Color32::from_rgb(86, 207, 164);
+const MUTED: Color32 = Color32::from_rgb(153, 169, 188);
+const RED: Color32 = Color32::from_rgb(244, 111, 116);
+const PANEL: Color32 = Color32::from_rgb(26, 35, 49);
+const MAX_LOG: usize = 5000;
+const MAX_LOG_BYTES: usize = 1_000_000;
+const LOCAL: i32 = -1;
+
+struct Action {
+    name: &'static str,
+    detail: &'static str,
+    args: &'static [&'static str],
+}
+
+const QUEST: &[Action] = &[
+    Action {
+        name: "เดินเควสซ้ายจอ ไม่วาร์ป",
+        detail: "กดรายการเควสด้านซ้าย",
+        args: &["quest", "--left-tracker"],
+    },
+    Action {
+        name: "เควสจากเมนู ไม่วาร์ป",
+        detail: "เปิดเมนูและเดินไปหาเป้าหมาย",
+        args: &["quest"],
+    },
+    Action {
+        name: "เดินเควสแบบวาร์ป",
+        detail: "ใช้การย้ายทันทีเมื่อมีให้ใช้",
+        args: &["quest", "--warp"],
+    },
+    Action {
+        name: "กดเควสซ้ายจอแบบวาร์ป",
+        detail: "รายการเควสด้านซ้ายและวาร์ป",
+        args: &["quest", "--warp-left-tracker"],
+    },
+    Action {
+        name: "กิจกรรมรายวัน",
+        detail: "รับรางวัลรายวัน เปิด Skip และหมุนจนตั๋วหมด",
+        args: &["daily"],
+    },
+];
+const FARM: &[Action] = &[
+    Action {
+        name: "ฟาร์มแมพ (AUTO จาก RAM)",
+        detail: "อ่าน AUTO จาก RAM • เติมยาเมื่อเหลือต่ำกว่า 200 • แลกป้ายรอบแรกและทุก 15 นาที",
+        args: &["farm", "--ram-auto"],
+    },
+    Action {
+        name: "ฟาร์มดันทอง",
+        detail: "เลือกชั้นล่างสุดที่ปลดล็อกแยกตามจอ",
+        args: &["gold"],
+    },
+    Action {
+        name: "ฟามดันทอง(ต้นฉบับ)",
+        detail: "เข้าดันแบบใหม่ • ล่าแบบต้นฉบับ • โดดคู่ 0.4 วินาที",
+        args: &["gold", "--original"],
+    },
+    Action {
+        name: "สงครามตะลุมบอน",
+        detail: "จับคู่และต่อสู้ในช่วงกิจกรรม",
+        args: &["battle"],
+    },
+    Action {
+        name: "รีจอยเข้าเกม",
+        detail: "กลับเข้าเกมหนึ่งครั้งจากหน้าหลุด",
+        args: &["rejoin"],
+    },
+];
+const MARKET: &[Action] = &[
+    Action {
+        name: "ขายผนึก",
+        detail: "เปิดตลาด → ขาย → หมวดผนึก (ดาบ)",
+        args: &["sell"],
+    },
+    Action {
+        name: "ขายขยะในกระเป๋า",
+        detail: "เปิดและขยายกระเป๋า → ขายขยะตามภาพ",
+        args: &["junk"],
+    },
+    Action {
+        name: "สรุปเงิน (ทอง)",
+        detail: "อ่านยอดทองของจอที่เลือก",
+        args: &["money"],
+    },
+    Action {
+        name: "เปลี่ยนโซน",
+        detail: "จอ 0 ไปโซน 1 จอ 1–10 ตามเลขจอ วนเมื่อโซนไม่พอ",
+        args: &["zone"],
+    },
+];
+const CAPTURE: Action = Action {
+    name: "จับภาพ MuMu",
+    detail: "บันทึกภาพ Native ลง shots",
+    args: &["shot"],
+};
+const PRICE: Action = Action {
+    name: "ดูราคาที่ตั้งไว้",
+    detail: "",
+    args: &["config"],
+};
+const NATIVE_CHECK: Action = Action {
+    name: "เช็ค Native",
+    detail: "ตรวจการเชื่อมต่อและความละเอียด",
+    args: &["quest", "--list"],
+};
+
+enum Event {
+    Devices(Result<Vec<InstanceInfo>, String>),
+    Line(i32, String, bool),
+    Finished(i32, bool, bool),
+    Update(Result<Option<update::Release>, String>),
+    Prepared(Result<PathBuf, String>),
+}
+
+#[derive(Clone)]
+struct Sender {
+    tx: mpsc::SyncSender<Event>,
+    ctx: egui::Context,
+}
+impl Sender {
+    fn send(&self, event: Event) {
+        self.ctx.request_repaint();
+        let _ = self.tx.send(event);
+        self.ctx.request_repaint();
+    }
+}
+
+struct Job {
+    label: String,
+    stop: Arc<AtomicBool>,
+    stopping: bool,
+}
+
+struct LogLine {
+    index: i32,
+    text: String,
+    error: bool,
+}
+
+fn read_pipe<R: std::io::Read + Send + 'static>(
+    stream: R,
+    index: i32,
+    error: bool,
+    sender: Sender,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut stream = BufReader::new(stream);
+        let mut buffer = Vec::new();
+        while let Ok(n) = stream.read_until(b'\n', &mut buffer) {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buffer);
+            let line = text
+                .trim_end_matches(['\n', '\r'])
+                .chars()
+                .take(8192)
+                .collect();
+            sender.send(Event::Line(index, line, error));
+            buffer.clear();
+        }
+    })
+}
+
+fn launch_worker(
+    root: PathBuf,
+    index: i32,
+    args: &'static [&'static str],
+    stop: Arc<AtomicBool>,
+    sender: Sender,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<(bool, bool)> {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .creation_flags(HIDDEN)
+                .current_dir(&root)
+                .arg("--worker")
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if index != LOCAL {
+                command.arg(format!("index:{index}"));
+            }
+            let graceful = matches!(
+                args[0],
+                "quest" | "gold" | "battle" | "farm" | "rejoin" | "daily" | "junk"
+            );
+            let stop_file = root.join(format!(
+                "{}-stop-{}-{index}.flag",
+                args[0],
+                std::process::id()
+            ));
+            if graceful {
+                if stop_file.exists() {
+                    std::fs::remove_file(&stop_file)?;
+                }
+                command.arg("--stop-file").arg(&stop_file);
+            }
+            let mut child = command.spawn()?;
+            let output = read_pipe(
+                child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| anyhow!("stdout unavailable"))?,
+                index,
+                false,
+                sender.clone(),
+            );
+            let errors = read_pipe(
+                child
+                    .stderr
+                    .take()
+                    .ok_or_else(|| anyhow!("stderr unavailable"))?,
+                index,
+                true,
+                sender.clone(),
+            );
+            let mut stopping = None;
+            let status = loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                if stop.load(Ordering::Relaxed) && stopping.is_none() {
+                    stopping = Some(Instant::now());
+                    if !graceful || std::fs::write(&stop_file, b"stop").is_err() {
+                        let _ = child.kill();
+                    }
+                }
+                if stopping.is_some_and(|time| time.elapsed() > Duration::from_secs(15)) {
+                    let _ = child.kill();
+                }
+                thread::sleep(Duration::from_millis(100));
+            };
+            let _ = output.join();
+            let _ = errors.join();
+            if graceful {
+                let _ = std::fs::remove_file(stop_file);
+            }
+            Ok((status.success(), stopping.is_some()))
+        })();
+        match result {
+            Ok((success, stopped)) => sender.send(Event::Finished(index, success, stopped)),
+            Err(error) => {
+                sender.send(Event::Line(index, format!("ผิดพลาด: {error:#}"), true));
+                sender.send(Event::Finished(index, false, false));
+            }
+        }
+    });
+}
+
+struct Dashboard {
+    root: PathBuf,
+    sender: Sender,
+    receiver: mpsc::Receiver<Event>,
+    devices: Vec<InstanceInfo>,
+    selected: BTreeSet<i32>,
+    jobs: BTreeMap<i32, Job>,
+    statuses: BTreeMap<i32, String>,
+    logs: VecDeque<LogLine>,
+    log_bytes: usize,
+    auto_scroll: bool,
+    refreshing: bool,
+    checked_devices: bool,
+    device_error: Option<String>,
+    checking: bool,
+    release: Option<update::Release>,
+    update_text: String,
+    installing: bool,
+    show_update: bool,
+    closing: bool,
+    tab: usize,
+    money: BTreeMap<i32, u64>,
+}
+
+impl Dashboard {
+    fn new(root: &Path, ctx: &egui::Context) -> Self {
+        let (tx, receiver) = mpsc::sync_channel(2048);
+        let mut app = Self {
+            root: root.to_path_buf(),
+            sender: Sender {
+                tx,
+                ctx: ctx.clone(),
+            },
+            receiver,
+            devices: vec![],
+            selected: BTreeSet::new(),
+            jobs: BTreeMap::new(),
+            statuses: BTreeMap::new(),
+            logs: VecDeque::new(),
+            log_bytes: 0,
+            auto_scroll: true,
+            refreshing: false,
+            checked_devices: false,
+            device_error: None,
+            checking: false,
+            release: None,
+            update_text: String::new(),
+            installing: false,
+            show_update: false,
+            closing: false,
+            tab: 0,
+            money: BTreeMap::new(),
+        };
+        if let Ok(message) = std::fs::read_to_string(root.join(".update-status.txt")) {
+            app.log(LOCAL, message, false);
+        }
+        app.refresh();
+        app.check_update();
+        app
+    }
+
+    fn refresh(&mut self) {
+        if self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let devices = mumu::find_install_root()
+                .and_then(|root| mumu::list_instances(&root, false))
+                .map_err(|error| format!("{error:#}"));
+            sender.send(Event::Devices(devices));
+        });
+    }
+
+    fn check_update(&mut self) {
+        if self.checking || self.installing {
+            return;
+        }
+        self.checking = true;
+        self.update_text = "กำลังตรวจสอบเวอร์ชันล่าสุด…".into();
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            sender.send(Event::Update(update::check().map_err(|e| format!("{e:#}"))))
+        });
+    }
+
+    fn download_update(&mut self) {
+        if self.installing || !self.jobs.is_empty() {
+            return;
+        }
+        let Some(release) = self.release.clone() else {
+            return;
+        };
+        self.installing = true;
+        self.update_text = format!("กำลังดาวน์โหลด v{} และตรวจสอบไฟล์…", release.version);
+        let root = self.root.clone();
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            sender.send(Event::Prepared(
+                update::prepare(&root, &release).map_err(|e| format!("{e:#}")),
+            ))
+        });
+    }
+
+    fn log(&mut self, index: i32, text: String, error: bool) {
+        self.log_bytes += text.len();
+        self.logs.push_back(LogLine { index, text, error });
+        while self.logs.len() > MAX_LOG || self.log_bytes > MAX_LOG_BYTES {
+            if let Some(first) = self.logs.pop_front() {
+                self.log_bytes -= first.text.len();
+            }
+        }
+    }
+
+    fn start(&mut self, index: i32, action: &'static Action) {
+        if self.jobs.contains_key(&index) || self.installing || self.closing {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.log(index, format!("เริ่ม {}", action.name), false);
+        self.jobs.insert(
+            index,
+            Job {
+                label: action.name.into(),
+                stop: stop.clone(),
+                stopping: false,
+            },
+        );
+        launch_worker(
+            self.root.clone(),
+            index,
+            action.args,
+            stop,
+            self.sender.clone(),
+        );
+    }
+
+    fn start_selected(&mut self, action: &'static Action) {
+        let indices: Vec<_> = self
+            .devices
+            .iter()
+            .filter(|d| {
+                d.running && self.selected.contains(&d.index) && !self.jobs.contains_key(&d.index)
+            })
+            .map(|d| d.index)
+            .collect();
+        if action.args[0] == "money" {
+            self.money.clear();
+        }
+        for index in indices {
+            self.start(index, action);
+        }
+    }
+
+    fn stop(&mut self, index: i32) {
+        if let Some(job) = self.jobs.get_mut(&index) {
+            job.stop.store(true, Ordering::Relaxed);
+            job.stopping = true;
+        }
+    }
+
+    fn stop_all(&mut self) {
+        for index in self.jobs.keys().copied().collect::<Vec<_>>() {
+            self.stop(index);
+        }
+    }
+
+    fn process_events(&mut self, ctx: &egui::Context) {
+        for _ in 0..600 {
+            let Ok(event) = self.receiver.try_recv() else {
+                break;
+            };
+            match event {
+                Event::Devices(result) => {
+                    self.refreshing = false;
+                    match result {
+                        Ok(devices) => {
+                            self.selected.retain(|index| {
+                                devices.iter().any(|d| d.index == *index && d.running)
+                            });
+                            if !self.checked_devices {
+                                self.selected
+                                    .extend(devices.iter().filter(|d| d.running).map(|d| d.index));
+                            }
+                            let first_scan = !self.checked_devices;
+                            self.checked_devices = true;
+                            self.device_error = None;
+                            self.devices = devices;
+                            if first_scan {
+                                let mut args = std::env::args().skip(1);
+                                if args.next().as_deref() == Some("--resume-farm") {
+                                    let requested: BTreeSet<i32> = args
+                                        .filter_map(|arg| arg.parse().ok())
+                                        .collect();
+                                    self.selected.retain(|id| requested.contains(id));
+                                    // Resuming existing jobs must not replay the initial trade.
+                                    const RESUME: Action = Action {
+                                        args: &["farm", "--ram-auto", "--resume-field"],
+                                        ..FARM[0]
+                                    };
+                                    self.start_selected(&RESUME);
+                                }
+                            }
+                        }
+                        Err(error) => self.device_error = Some(error),
+                    }
+                }
+                Event::Line(index, line, error) => {
+                    if let Some((_, amount)) = line
+                        .strip_prefix("รวม 1/1 เครื่อง")
+                        .and_then(|s| s.split_once(':'))
+                    {
+                        if let Some(value) = amount
+                            .trim()
+                            .strip_suffix(" ทอง")
+                            .and_then(|s| s.replace(',', "").parse().ok())
+                        {
+                            self.money.insert(index, value);
+                        }
+                    }
+                    self.log(index, line, error);
+                }
+                Event::Finished(index, success, stopped) => {
+                    let label = self
+                        .jobs
+                        .remove(&index)
+                        .map(|job| job.label)
+                        .unwrap_or_default();
+                    let status = if stopped {
+                        "หยุดแล้ว"
+                    } else if success {
+                        "เสร็จแล้ว"
+                    } else {
+                        "ผิดพลาด"
+                    };
+                    self.statuses.insert(index, status.into());
+                    self.log(index, format!("{label} — {status}"), !success && !stopped);
+                }
+                Event::Update(result) => {
+                    self.checking = false;
+                    match result {
+                        Ok(Some(release)) => {
+                            self.update_text = format!("มีเวอร์ชันใหม่ v{}", release.version);
+                            self.release = Some(release);
+                        }
+                        Ok(None) => {
+                            self.update_text = "ใช้เวอร์ชันล่าสุดแล้ว".into();
+                            self.release = None;
+                        }
+                        Err(_) => self.update_text = "ตรวจสอบเวอร์ชันไม่สำเร็จ กรุณาลองใหม่".into(),
+                    }
+                }
+                Event::Prepared(result) => match result {
+                    Ok(stage) => match update::start_install(&self.root, &stage) {
+                        Ok(()) => {
+                            self.update_text = "กำลังติดตั้งและเปิดโปรแกรมใหม่".into();
+                            self.installing = false;
+                            self.closing = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(error) => {
+                            self.installing = false;
+                            self.update_text = format!("เริ่มติดตั้งไม่ได้: {error:#}");
+                        }
+                    },
+                    Err(error) => {
+                        self.installing = false;
+                        self.update_text = format!("ดาวน์โหลดไม่สำเร็จ: {error}");
+                    }
+                },
+            }
+        }
+        if self.closing && self.jobs.is_empty() && !self.installing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint_after(Duration::from_millis(150));
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Quest Rust").size(27.0).strong().color(GREEN));
+            ui.label(RichText::new(format!("v{}", update::VERSION)).color(MUTED));
+            ui.separator();
+            ui.label(RichText::new("MuMu Native").color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(if self.release.is_some() {
+                        "⬆ อัปเดตใหม่"
+                    } else {
+                        "อัปเดต"
+                    })
+                    .clicked()
+                {
+                    self.show_update = true;
+                }
+                let count = self.jobs.keys().filter(|&&index| index != LOCAL).count();
+                ui.label(
+                    RichText::new(format!("ทำงาน {count} จอ")).color(if count > 0 {
+                        GREEN
+                    } else {
+                        MUTED
+                    }),
+                );
+            });
+        });
+        ui.add_space(3.0);
+        ui.label(RichText::new("เลือกจอ แล้วกดงานที่ต้องการ แต่ละจอทำงานแยกกันได้").color(MUTED));
+    }
+
+    fn device_list(&mut self, ui: &mut egui::Ui) {
+        ui.heading("เครื่อง MuMu");
+        let online = self.devices.iter().filter(|d| d.running).count();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("เปิดอยู่ {online} / {}", self.devices.len())).color(GREEN),
+            );
+            if ui
+                .add_enabled(!self.refreshing, egui::Button::new("รีเฟรช"))
+                .clicked()
+            {
+                self.refresh();
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("เลือกทั้งหมด").clicked() {
+                self.selected = self
+                    .devices
+                    .iter()
+                    .filter(|d| d.running)
+                    .map(|d| d.index)
+                    .collect();
+            }
+            if ui.button("ยกเลิกเลือก").clicked() {
+                self.selected.clear();
+            }
+        });
+        if self.refreshing {
+            ui.spinner();
+        }
+        if let Some(error) = &self.device_error {
+            ui.colored_label(RED, error);
+        }
+        if self.devices.is_empty() && !self.refreshing {
+            ui.label("ยังไม่พบเครื่องที่เปิดอยู่");
+        }
+        ui.separator();
+        let mut stops = Vec::new();
+        egui::ScrollArea::vertical()
+            .id_salt("devices")
+            .show(ui, |ui| {
+                for device in &self.devices {
+                    let job = self.jobs.get(&device.index);
+                    let active = job.is_some();
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+                            ui.horizontal(|ui| {
+                                let mut selected = self.selected.contains(&device.index);
+                                if ui
+                                    .add_enabled(
+                                        device.running,
+                                        egui::Checkbox::new(&mut selected, ""),
+                                    )
+                                    .changed()
+                                {
+                                    if selected {
+                                        self.selected.insert(device.index);
+                                    } else {
+                                        self.selected.remove(&device.index);
+                                    }
+                                }
+                                ui.label(RichText::new(format!("จอ {}", device.index)).strong());
+                                ui.label(
+                                    RichText::new(if device.running { "●" } else { "○" })
+                                        .color(if active { GREEN } else { MUTED }),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&device.name).size(13.0).color(MUTED),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&device.name);
+                            });
+                            let status = if let Some(job) = job {
+                                if job.stopping {
+                                    "กำลังหยุด…".to_owned()
+                                } else {
+                                    job.label.clone()
+                                }
+                            } else if !device.running {
+                                "ปิดอยู่".into()
+                            } else {
+                                self.statuses
+                                    .get(&device.index)
+                                    .cloned()
+                                    .unwrap_or_else(|| "พร้อม".into())
+                            };
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(job) = job {
+                                            if ui
+                                                .add_enabled(
+                                                    !job.stopping,
+                                                    egui::Button::new(
+                                                        RichText::new("หยุด").color(RED),
+                                                    )
+                                                    .small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                stops.push(device.index);
+                                            }
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&status).size(13.0).color(
+                                                            if active { GREEN } else { MUTED },
+                                                        ),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&status);
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(3.0);
+                }
+            });
+        for index in stops {
+            self.stop(index);
+        }
+    }
+
+    fn actions(&mut self, ui: &mut egui::Ui) {
+        let ready = self
+            .devices
+            .iter()
+            .filter(|d| {
+                d.running && self.selected.contains(&d.index) && !self.jobs.contains_key(&d.index)
+            })
+            .count();
+        ui.horizontal(|ui| {
+            ui.heading("สั่งงาน");
+            ui.label(
+                RichText::new(format!("เลือก {} จอ · พร้อม {ready}", self.selected.len()))
+                    .color(MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.jobs.is_empty(),
+                        egui::Button::new(RichText::new("■ หยุดทุกงาน").color(RED)),
+                    )
+                    .clicked()
+                {
+                    self.stop_all();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            for (i, label) in ["เควส", "ฟาร์ม / ต่อสู้", "ขาย / จัดการ"].iter().enumerate()
+            {
+                ui.selectable_value(&mut self.tab, i, *label);
+            }
+        });
+        ui.add_space(8.0);
+        let actions = [QUEST, FARM, MARKET][self.tab];
+        let enabled = ready > 0 && !self.installing && !self.closing;
+        for row in actions.chunks(2) {
+            ui.columns(2, |columns| {
+                for (column, action) in columns.iter_mut().zip(row.iter()) {
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .corner_radius(9)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(column, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new(action.name).size(16.0).strong());
+                            ui.label(RichText::new(action.detail).size(13.0).color(MUTED));
+                            ui.add_space(5.0);
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::new(RichText::new("เริ่ม").strong())
+                                        .fill(Color32::from_rgb(39, 95, 78))
+                                        .min_size(Vec2::new(ui.available_width(), 29.0)),
+                                )
+                                .clicked()
+                            {
+                                self.start_selected(action);
+                            }
+                        });
+                }
+            });
+            ui.add_space(6.0);
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(enabled, egui::Button::new(NATIVE_CHECK.name))
+                .clicked()
+            {
+                self.start_selected(&NATIVE_CHECK);
+            }
+            if ui
+                .add_enabled(enabled, egui::Button::new(CAPTURE.name))
+                .clicked()
+            {
+                self.start_selected(&CAPTURE);
+            }
+            if ui
+                .add_enabled(
+                    !self.jobs.contains_key(&LOCAL) && !self.installing,
+                    egui::Button::new(PRICE.name),
+                )
+                .clicked()
+            {
+                self.start(LOCAL, &PRICE);
+            }
+            if ui.button("CropTemplate").clicked() {
+                if let Err(error) = std::env::current_exe().and_then(|exe| {
+                    Command::new(exe)
+                        .arg("--crop")
+                        .creation_flags(HIDDEN)
+                        .spawn()
+                }) {
+                    self.log(LOCAL, error.to_string(), true);
+                }
+            }
+        });
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("LOG รวม");
+            ui.checkbox(&mut self.auto_scroll, "เลื่อนตาม");
+            if ui.button("ล้าง LOG").clicked() {
+                self.logs.clear();
+                self.log_bytes = 0;
+            }
+            if ui.button("คัดลอก").clicked() {
+                let text = self
+                    .logs
+                    .iter()
+                    .map(|line| format!("[{}] {}", line.index, line.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.ctx().copy_text(text);
+            }
+        });
+        if !self.money.is_empty() {
+            ui.colored_label(
+                GREEN,
+                format!(
+                    "ทองรวม {} จอ  •  {}",
+                    self.money.len(),
+                    crate::game::fmt(self.money.values().sum())
+                ),
+            );
+        }
+        egui::Frame::new()
+            .fill(Color32::from_rgb(13, 21, 31))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(
+                    ui.available_width(),
+                    ui.available_height().max(100.0),
+                ));
+                if self.logs.is_empty() {
+                    ui.label(RichText::new("ผลการทำงานจะแสดงที่นี่").color(MUTED));
+                }
+                egui::ScrollArea::both()
+                    .id_salt("log")
+                    .stick_to_bottom(self.auto_scroll)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 18.0, self.logs.len(), |ui, range| {
+                        for line in self.logs.range(range) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "[{}] {}",
+                                        if line.index == LOCAL {
+                                            "โปรแกรม".into()
+                                        } else {
+                                            format!("จอ {}", line.index)
+                                        },
+                                        line.text
+                                    ))
+                                    .size(13.0)
+                                    .color(if line.error {
+                                        RED
+                                    } else {
+                                        Color32::from_rgb(218, 228, 237)
+                                    }),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if !self.show_update {
+            return;
+        }
+        let mut open = self.show_update;
+        egui::Window::new("อัปเดต Quest Rust")
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .resizable(true)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(format!("เวอร์ชันที่ใช้อยู่ v{}", update::VERSION));
+                ui.add_space(8.0);
+                ui.label(&self.update_text);
+                if self.checking || self.installing {
+                    ui.spinner();
+                }
+                if self.release.is_some() {
+                    ui.separator();
+                    ui.label("โปรแกรมจะปิดและเปิดใหม่หลังติดตั้ง เสร็จงานทุกจอก่อนอัปเดต");
+                    if ui
+                        .add_enabled(
+                            !self.installing && !self.checking && self.jobs.is_empty(),
+                            egui::Button::new("ดาวน์โหลดและอัปเดต"),
+                        )
+                        .clicked()
+                    {
+                        self.download_update();
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !self.checking && !self.installing,
+                        egui::Button::new("ตรวจเวอร์ชันล่าสุด"),
+                    )
+                    .clicked()
+                {
+                    self.check_update();
+                }
+            });
+        self.show_update = open;
+    }
+}
+
+impl eframe::App for Dashboard {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_events(ctx);
+        if ctx.input(|i| i.viewport().close_requested())
+            && (!self.jobs.is_empty() || self.installing)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.installing {
+                self.closing = true;
+                self.stop_all();
+            }
+        }
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ui, |ui| self.header(ui));
+        egui::Panel::left("devices")
+            .resizable(true)
+            .default_size(250.0)
+            .min_size(210.0)
+            .max_size(340.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(19, 27, 39))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ui, |ui| self.device_list(ui));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(17, 25, 36))
+                    .inner_margin(egui::Margin::same(15)),
+            )
+            .show(ui, |ui| {
+                self.actions(ui);
+                ui.add_space(12.0);
+                ui.separator();
+                self.log_panel(ui);
+            });
+        self.update_window(ui.ctx());
+    }
+}
+
+fn style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(windows) = std::env::var_os("WINDIR") {
+        if let Ok(data) = std::fs::read(PathBuf::from(windows).join("Fonts/tahoma.ttf")) {
+            fonts
+                .font_data
+                .insert("Thai".into(), Arc::new(egui::FontData::from_owned(data)));
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .insert(0, "Thai".into());
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+    let mut style = egui::Style {
+        visuals: egui::Visuals::dark(),
+        ..Default::default()
+    };
+    style.visuals.panel_fill = Color32::from_rgb(17, 25, 36);
+    style.visuals.window_fill = PANEL;
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 58, 74);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(54, 86, 91);
+    style.visuals.selection.bg_fill = Color32::from_rgb(40, 91, 79);
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(15.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(14.0));
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+pub fn run(root: &Path) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1130.0, 760.0])
+            .with_min_inner_size([800.0, 620.0]),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let root = root.to_path_buf();
+    eframe::run_native(
+        "Quest Rust — MuMu Dashboard",
+        options,
+        Box::new(move |cc| {
+            style(&cc.egui_ctx);
+            Ok(Box::new(Dashboard::new(&root, &cc.egui_ctx)))
+        }),
+    )
+    .map_err(|error| anyhow!("{error}"))
+}
