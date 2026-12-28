@@ -155,7 +155,7 @@ pub(super) fn cleared(f: &Frame) -> bool {
 }
 
 pub(super) fn detect(v: &Templates, f: &Frame, prev: Option<Point>) -> Result<Observation> {
-    ensure!(landscape(f), "ต้องใช้ภาพ 1920x1080");
+    ensure!(landscape(f), "ต้องใช้ภาพ 1920×1080 หรือ 960×540");
     let mut lv = marks(v, f)?;
     lv.retain(|&(x, y)| mob_plate(f, (x + 50, y + 22)));
     let mobs: Vec<Point> = lv

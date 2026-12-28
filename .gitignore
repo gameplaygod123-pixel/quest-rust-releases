@@ -1,0 +1,21 @@
+/target/
+/crop_devices.json
+/crop_capture.png
+/crop_loaded.png
+/crop_preview.png
+/crop_save_dir.txt
+/detect_seals_debug.png
+/dist/
+/.quest-update-*/
+/.update-status.txt
+/*-stop-*.flag
+
+# Local emulator captures, app state and runtime dependencies
+/shots/
+/state/
+/.tools/
+/runtime/
+/*.exe
+/*.dll
+/*.lock.tmp
+/farm-*.lock

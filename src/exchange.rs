@@ -160,20 +160,30 @@ pub fn recover(s: &Screen, f: &Frame, stop: Option<&Path>) -> Result<bool> {
     anyhow::bail!("แลกเปลี่ยน -> ร้านยังไม่ปิด พักก่อนตรวจใหม่")
 }
 
-fn trade(s: &Screen, stop: Option<&Path>) -> Result<()> {
-    let f = s.ensure_landscape()?;
-    ensure!(
-        matches!(farm_auto(s.v, &f), Some(AutoState::On(_))),
-        "แลกเปลี่ยน -> ยังยืนยัน AUTO ในสนามไม่ได้"
-    );
+fn open_shop(s: &Screen, stop: Option<&Path>) -> Result<Frame> {
+    // Wait out combat effects on the translucent AUTO control.
+    let f = see(s, stop, "ยืนยัน AUTO ในสนาม", |f| {
+        matches!(farm_auto(s.v, f), Some(AutoState::On(_)))
+    })?;
     if !s.seen(&f, "exchange/icon", ICON, 0.92) {
         tap(s, &f, "supply/menu", MENU, stop)?;
     }
     let menu = see(s, stop, "เปิดเมนู", |f| s.seen(f, "exchange/icon", ICON, 0.92))?;
     tap(s, &menu, "exchange/icon", ICON, stop)?;
-    let shop = see(s, stop, "รอปุ่มเลือกอัตโนมัติ", |f| {
+    see(s, stop, "รอปุ่มเลือกอัตโนมัติ", |f| {
         shop_exit(s.v, f).is_some() && s.seen(f, "exchange/select", SELECT, 0.94)
-    })?;
+    })
+}
+
+#[cfg(test)]
+pub(super) fn live_preview(s: &Screen) -> Result<()> {
+    let f = open_shop(s, None)?;
+    ensure!(recover(s, &f, None)?, "shop did not close");
+    Ok(())
+}
+
+fn trade(s: &Screen, stop: Option<&Path>) -> Result<()> {
+    let shop = open_shop(s, stop)?;
     tap(s, &shop, "exchange/select", SELECT, stop)?;
     s.say("ฟาร์มแมพ -> กดเลือกอัตโนมัติแล้ว");
     wait(1.5);
@@ -273,6 +283,16 @@ mod tests {
         assert!(!reward_shop(&v, &f));
         stamp(&mut f, v.get("exchange/submit").unwrap(), 387, 940);
         assert!(reward_shop(&v, &f));
+        let mut half = Templates::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("templates"))?;
+        half.prepare_half_ui();
+        // The native tab and buttons differ from the HD renderer.
+        let small = v.resize(&f.bgr, 1920, 1080, 3, 960, 540, true);
+        f.bgr = crate::viewport::expand(&v, &small, 3);
+        stamp(&mut f, half.get("exchange/tab").unwrap(), 275, 122);
+        stamp(&mut f, half.get("exchange/select").unwrap(), 800, 549);
+        assert!(!reward_shop(&half, &f));
+        stamp(&mut f, half.get("exchange/submit").unwrap(), 387, 951);
+        assert!(reward_shop(&half, &f), "{:?}", inspect(&half, &f));
         Ok(())
     }
 

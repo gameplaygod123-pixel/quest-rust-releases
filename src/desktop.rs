@@ -556,7 +556,8 @@ impl Dashboard {
             ui.heading(RichText::new("Quest Rust").size(27.0).strong().color(GREEN));
             ui.label(RichText::new(format!("v{}", update::VERSION)).color(MUTED));
             ui.separator();
-            ui.label(RichText::new("MuMu Native").color(MUTED));
+            ui.label(RichText::new("MuMu Native").color(MUTED))
+                .on_hover_text("รองรับ 960×540 และ 1920×1080 แยกตามจออัตโนมัติ");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button(if self.release.is_some() {

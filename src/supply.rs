@@ -339,7 +339,8 @@ fn list(s: &Screen, stop: Option<&Path>, item: Item) -> Result<Frame> {
     let r = (333, 470, 1428, 1572);
     let start = see(s, stop, |f| {
         landscape(f)
-            && (s.in_field(f) || farm_auto(s.v, f).is_some())
+            && (s.in_field(f) || farm_auto(s.v, f).is_some()
+                || s.seen(f, "supply/menu_open", (0, 84, 1824, 1918), 0.92))
             && (s.seen(f, "supply/shop", r, 0.92)
                 || s.seen(f, "supply/menu", (0, 84, 1824, 1918), 0.92))
     })

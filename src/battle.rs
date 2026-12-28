@@ -311,7 +311,7 @@ pub fn run(root: &Path, s: &Screen, rounds: i32, stop_file: Option<&Path>) -> Re
                 captures_failed = 0;
                 f
             }
-            Ok(_) => bail!("สงครามรองรับภาพ Native 1920x1080"),
+            Ok(_) => bail!("สงครามรองรับภาพ 1920×1080 หรือ 960×540"),
             Err(e) => {
                 captures_failed += 1;
                 if captures_failed >= 5 {

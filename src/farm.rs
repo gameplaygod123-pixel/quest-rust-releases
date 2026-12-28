@@ -40,7 +40,7 @@ fn snapshot(s: &Screen, quick: bool) -> Result<Option<Frame>> {
     if !quick {
         return s.shot().map(Some);
     }
-    s.device.capture_with(|w, h, raw| {
+    s.device.capture_with(s.v, |w, h, raw| {
         if (w, h) == (1920, 1080) && stable_field(s.v, raw)? {
             return Ok(None);
         }

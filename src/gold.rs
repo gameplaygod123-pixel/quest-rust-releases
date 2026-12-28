@@ -683,7 +683,7 @@ fn can_pause_clear(obs: &Observation, anchor: Option<(Point, i32)>, missing: u32
 }
 
 fn observe(v: &Templates, frame: &Frame, previous: Option<Point>) -> Result<Observation> {
-    ensure!(landscape(frame), "ดันทองต้องใช้ภาพ Native 1920x1080");
+    ensure!(landscape(frame), "ดันทองต้องใช้ภาพ 1920×1080 หรือ 960×540");
     if dungeon_cleared(frame) {
         return Ok(Observation {
             mobs: vec![],

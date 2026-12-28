@@ -21,6 +21,7 @@ pub struct Options {
 }
 #[derive(Default)]
 pub struct State {
+    tracker_tapped: Option<Instant>,
     warp_pending: Option<Instant>,
     warp_confirm: Option<Instant>,
     action_pending: Option<Instant>,
@@ -843,6 +844,11 @@ impl State {
                 done!(self.upgrade_light_skill(s, &page)?, true)
             }
         }
+        // Some maps transfer immediately and go straight to an NPC.
+        if self.warp_pending.is_some() && dialogue(s, &f) {
+            self.warp_pending = None;
+            self.warp_confirm = Some(now);
+        }
         if o.warp && self.warp_pending.is_some() {
             if let Some(p) = warp_confirm(s.v, &f) {
                 self.warp_pending = None;
@@ -892,6 +898,7 @@ impl State {
             }
         }
         if running(s, &f) {
+            self.tracker_tapped = None;
             if o.warp && !recent(self.warp_confirm, 4.) {
                 if let Some(p) = warp_button(s.v, &f) {
                     self.warp_pending = Some(now);
@@ -1101,6 +1108,11 @@ impl State {
             if !field(s, &f) {
                 done!("ว่าง -> ไม่ได้อยู่ในสนาม", true)
             }
+            // Repeated taps while the game responds can cancel the route.
+            if recent(self.tracker_tapped, 3.0) {
+                done!("เควสซ้าย -> รอหน้าข้อมูลภารกิจหรือเริ่มเดิน", false)
+            }
+            self.tracker_tapped = Some(now);
             tap!((250, 232), "ว่าง -> กดเควสแถวแรกจากแผงซ้าย")
         }
         if !menu(s, &f) && !field(s, &f) {

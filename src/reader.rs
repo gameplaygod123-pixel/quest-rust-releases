@@ -7,7 +7,7 @@ use std::path::Path;
 pub fn scan(v: &Templates, f: &Frame, dir: &Path) -> Result<Value> {
     ensure!(
         (f.width, f.height) == (1920, 1080),
-        "ต้องใช้ภาพ Native 1920x1080"
+        "ต้องใช้ภาพ 1920×1080 หรือ 960×540"
     );
     std::fs::create_dir_all(dir)?;
     let find = |name: &str, r| v.find(f, &format!("reader/{name}"), r, 0.90, true);

@@ -18,6 +18,7 @@ mod mumu;
 mod quest;
 mod update;
 mod vision;
+mod viewport;
 mod zone;
 use anyhow::{ensure, Context, Result};
 use game::Screen;
@@ -152,17 +153,35 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         return crop::grab(args);
     }
     let v = Templates::load(&root.join("templates"))?;
+    // Offline inspection must use the same coordinates as live workers.
+    // Do not scale individual PNG templates or arbitrary crops.
+    let reduced_templates = std::cell::OnceCell::new();
+    let read_shot = |path: &Path| -> Result<(frame::Frame, &Templates)> {
+        let mut f = read_png(path)?;
+        if (f.width, f.height) == viewport::HALF {
+            f.bgr = viewport::expand(&v, &f.bgr, 3);
+            (f.width, f.height) = viewport::FULL;
+            if reduced_templates.get().is_none() {
+                let mut half = Templates::load(&root.join("templates"))?;
+                half.prepare_half_ui();
+                reduced_templates.set(half).ok();
+            }
+            return Ok((f, reduced_templates.get().unwrap()));
+        }
+        Ok((f, &v))
+    };
     if action == "screen-inspect" {
         for file in args {
             let path = Path::new(file);
             let dir = root.join("shots").join("reader").join(path.file_stem().context("ชื่อไฟล์")?);
-            println!("{}",reader::scan(&v,&read_png(path)?,&dir)?);
+            let (frame, v) = read_shot(path)?;
+            println!("{}",reader::scan(v, &frame, &dir)?);
         }
         return Ok(());
     }
     if action == "exchange-inspect" {
         for file in args {
-            let f=read_png(Path::new(file))?;
+            let (f, v) = read_shot(Path::new(file))?;
             println!("{file}: {}",exchange::inspect(&v,&f));
         }
         return Ok(());
@@ -170,14 +189,14 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     if action == "battle-inspect" {
         ensure!(!args.is_empty(), "ระบุภาพ Native PNG");
         for file in args {
-            let f = read_png(Path::new(file))?;
+            let (f, v) = read_shot(Path::new(file))?;
             println!("{file}: {}", battle::inspect(&v, &f));
         }
         return Ok(());
     }
     if action=="supply-inspect" {
         for path in args {
-            let f=read_png(Path::new(path))?;
+            let (f, v) = read_shot(Path::new(path))?;
             println!("{path}: {}",supply::inspect(&v,&f));
         }
         return Ok(());
@@ -188,7 +207,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         let mut files = args.iter().filter(|file| file.as_str() != "--original").peekable();
         ensure!(files.peek().is_some(), "ระบุภาพ Native PNG");
         for file in files {
-            let f = read_png(Path::new(file))?;
+            let (f, v) = read_shot(Path::new(file))?;
             let result = if original {
                 gold::inspect_original(&v, &f)?
             } else {
@@ -201,7 +220,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     if action == "daily-inspect" {
         ensure!(!args.is_empty(), "ระบุภาพ Native PNG");
         for file in args {
-            let frame = read_png(Path::new(file))?;
+            let (frame, v) = read_shot(Path::new(file))?;
             println!("{file}: {}", daily::inspect(&v, &frame));
         }
         return Ok(());
@@ -209,7 +228,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     if action == "rejoin-inspect" {
         ensure!(!args.is_empty(), "ระบุภาพ Native PNG");
         for file in args {
-            let frame = read_png(Path::new(file))?;
+            let (frame, v) = read_shot(Path::new(file))?;
             println!(
                 "{file}: {}",
                 serde_json::json!({
@@ -233,7 +252,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     if action == "offline" {
         let cfg = cfg.as_ref().unwrap();
         let file = args.first().context("ระบุภาพ PNG")?;
-        let f = read_png(Path::new(file))?;
+        let (f, v) = read_shot(Path::new(file))?;
         println!("{} | {}x{}", v.backend_info(), f.width, f.height);
         let start = std::time::Instant::now();
         let hits = market::detect(&v, &f, cfg, cfg.detect.scale, false);
@@ -260,7 +279,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     if action == "compare" {
         let cfg = cfg.as_ref().unwrap();
         for file in args {
-            let f = read_png(Path::new(file))?;
+            let (f, v) = read_shot(Path::new(file))?;
             if !game::landscape(&f) {
                 continue;
             }
@@ -463,11 +482,26 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         devices.len(),
         v.backend_info()
     );
+    // A parallel command may include both sizes. Keep the native templates
+    // unchanged and share a single half-size set across small devices.
+    let half_templates = if devices.iter().any(|d| d.connect().ok() == Some(viewport::HALF)) {
+        let mut half = Templates::load(&root.join("templates"))?;
+        half.prepare_half_ui();
+        Some(half)
+    } else {
+        None
+    };
     let job = |d: &mumu::Device| -> Result<u64> {
+        let size = d.connect()?;
+        let v = if size == viewport::HALF {
+            half_templates.as_ref().context("ขนาดจอเปลี่ยน กรุณาเริ่มงานใหม่")?
+        } else {
+            &v
+        };
         let s = Screen {
             device: d,
             runtime: &runtime,
-            v: &v,
+            v,
         };
         match action {
             "quest" => quest::run(&s, options, value(args, "--stop-file").map(Path::new)),

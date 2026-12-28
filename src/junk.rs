@@ -119,11 +119,40 @@ fn chest_level(v: &Templates, f: &Frame, (x, y): Point) -> Option<&'static str> 
     for key in ["lv10", "lv30", "lv50", "lv70"] {
         let t = v.get(&format!("bag_junk/levels/{key}"))?;
         let (score, _) = v.best(f, t, area, true)?;
-        levels.push((score, key));
+        // Compare one score per level, even when several backgrounds match.
+        let mut best = score;
+        if key == "lv50" {
+            for tint in ["green", "orange", "field"] {
+                if let Some(label) = v.get(&format!("bag_junk/levels/lv50_{tint}")) {
+                    if let Some((value, _)) = v.best(f, label, area, true) {
+                        best = best.max(value);
+                    }
+                }
+            }
+        }
+        levels.push((best, key));
     }
     levels.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (best, level) = levels[0];
     (level != "lv70" && best >= 0.87 && best - levels[1].0 > 0.025).then_some(level)
+}
+
+fn chest_icons<'a>(v: &'a Templates, family: &'a str) -> impl Iterator<Item = (Frame, f32)> + 'a {
+    [
+        "lv30_green", "lv30_gray", "lv10_orange", "lv30_orange",
+        "lv50_orange", "lv50_gray", "lv50_green", "native",
+    ].into_iter().filter_map(move |sample| {
+        if sample == "native" {
+            // Native samples exclude the level and stack count already.
+            let t = v.get(&format!("bag_junk/native/{family}"))?;
+            return Some((t.clone(), 0.92));
+        }
+        if matches!(sample, "lv50_green" | "lv50_gray") && v.get("bag_junk/levels/lv50_green").is_none() {
+            return None;
+        }
+        let t = v.get(&format!("{ITEMS}{family}_{sample}"))?;
+        Some((crop(t, (24, 65, 19, 77)), 0.74))
+    })
 }
 
 pub fn hits(v: &Templates, f: &Frame) -> Vec<Hit> {
@@ -132,19 +161,8 @@ pub fn hits(v: &Templates, f: &Frame) -> Vec<Hit> {
     }
     let mut selected: Vec<Hit> = vec![];
     for family in ["emblem", "crystal", "sword"] {
-        for sample in [
-            "lv30_green",
-            "lv30_gray",
-            "lv10_orange",
-            "lv30_orange",
-            "lv50_orange",
-        ] {
-            let Some(template) = v.get(&format!("{ITEMS}{family}_{sample}")) else {
-                continue;
-            };
-            // Exclude the level, colored border and stack count.
-            let icon = crop(template, (24, 65, 19, 77));
-            for (score, p) in v.hits(f, &icon, INVENTORY, 0.74) {
+        for (icon, threshold) in chest_icons(v, family) {
+            for (score, p) in v.hits(f, &icon, INVENTORY, threshold) {
                 if selected
                     .iter()
                     .any(|h| (h.point.0 - p.0).abs() < 60 && (h.point.1 - p.1).abs() < 60)
@@ -170,13 +188,10 @@ fn same_chest(v: &Templates, f: &Frame, hit: &Hit) -> bool {
     if chest_level(v, f, hit.point) != Some(level) {
         return false;
     }
-    ["lv30_green", "lv30_gray", "lv10_orange", "lv30_orange", "lv50_orange"]
-        .iter().any(|sample| {
-            let Some(template) = v.get(&format!("{ITEMS}{family}_{sample}")) else { return false };
-            let icon = crop(template, (24, 65, 19, 77));
-            v.best(f, &icon, (y - 27, y + 28, x - 36, x + 37), false)
-                .is_some_and(|(score, _)| score >= 0.74)
-        })
+    chest_icons(v, family).any(|(icon, threshold)| {
+        v.best(f, &icon, (y - 27, y + 28, x - 36, x + 37), false)
+            .is_some_and(|(score, _)| score >= threshold)
+    })
 }
 
 fn cancel(s: &Screen, mut f: Frame) -> Result<Frame> {
@@ -207,6 +222,17 @@ fn ready(s: &Screen, f: &Frame) -> bool {
 }
 
 fn ancient(v: &Templates, f: &Frame) -> bool {
+    // The generic title is shared by unrelated prompts. At half size also
+    // check the button layout against the actual MuMu dialog before tapping.
+    if !landscape(f) || !v.contains(f, "bag_junk/ui/rare_warning_title", RARE, 0.88) {
+        return false;
+    }
+    if v.get("bag_junk/ui/ancient_yes").is_some()
+        && (!v.contains(f, "bag_junk/ui/ancient_yes", (655, 772, 983, 1290), 0.94)
+            || !v.contains(f, "bag_junk/ui/ancient_no", (655, 772, 630, 934), 0.94))
+    {
+        return false;
+    }
     ["rare_warning_body", "rare_warning_body_alt"].iter().any(|key| {
         v.find(f, &format!("{UI}{key}"), (440, 610, 658, 1265), 0.95, false).is_some()
     })
@@ -513,6 +539,49 @@ pub fn run(s: &Screen, dry: bool, stop: Option<&Path>) -> Result<u64> {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn native_ancient_requires_the_message_and_buttons() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let raw = v.decode_image(&root.join("tests/fixtures/ancient_540.png"))?;
+        let mut frame = Frame {
+            width: 1920,
+            height: 1080,
+            bgr: crate::viewport::expand(&v, &raw.bgr, 3),
+        };
+        assert!(ancient(&v, &frame));
+        let original = frame.clone();
+        for (top, bottom) in [(440, 610), (655, 772), (250, 420)] {
+            frame.bgr.copy_from_slice(&original.bgr);
+            frame.bgr[top * 1920 * 3..bottom * 1920 * 3].fill(0);
+            assert!(!ancient(&v, &frame));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_batch_rechecks_every_slot() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let raw = v.decode_image(&root.join("tests/fixtures/junk_540.png"))?;
+        let f = Frame {
+            width: 1920,
+            height: 1080,
+            bgr: crate::viewport::expand(&v, &raw.bgr, 3),
+        };
+        let selected = hits(&v, &f);
+        assert_eq!(selected.len(), 14);
+        for hit in &selected {
+            assert!(same_chest(&v, &f, hit), "{hit:?}");
+            let mut protected = hit.clone();
+            protected.point = (1445, 449);
+            assert!(!same_chest(&v, &f, &protected));
+        }
+        Ok(())
+    }
 
     #[test]
     fn expected_marks_must_be_exact() -> Result<()> {

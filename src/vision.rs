@@ -324,6 +324,42 @@ impl Templates {
         walk(dir, dir, &mut images)?;
         Ok(Self { images, matcher })
     }
+    // Half-size UI text loses fine strokes. Match the corresponding
+    // reconstructed template without lowering the free-counter threshold.
+    pub fn prepare_half_ui(&mut self) {
+        // Prefer native 960x540 references for small labels and quantity checks.
+        let overrides: Vec<_> = self.images.keys()
+            .filter(|key| key.starts_with("half/"))
+            .cloned()
+            .collect();
+        for name in [
+            "daily/sweet_zero", "daily/sweet_one", "daily/sweet_two", "daily/sweet_three",
+            "daily/level_title", "launch/disconnect_message", "battle/time_zero",
+            "exchange/title",
+            "exchange/icon", "exchange/mark", "exchange/check", "exchange/exit",
+            "supply/hp_tab", "supply/mp_tab", "supply/key_start", "supply/key",
+            "gold/inside_exit", "gold/field_auto", "supply/mp",
+        ] {
+            if let Some(mut t) = self.images.remove(name) {
+                let (w, h) = (t.width as i32, t.height as i32);
+                if w >= 2 && h >= 2 {
+                    let rows = h / 2;
+                    let half = self.resize(&t.bgr, w, h, 3, w / 2, rows, true);
+                    t.bgr = self.resize(&half, w / 2, rows, 3, w, h, false);
+                    // The cooldown overlay covers the upper edge of the MP icon.
+                    if name == "supply/mp" && h > 10 {
+                        t = crop(&t, (8, h, 0, w));
+                    }
+                }
+                self.images.insert(name.to_owned(), t);
+            }
+        }
+        for key in overrides {
+            if let Some(image) = self.images.remove(&key) {
+                self.images.insert(key["half/".len()..].to_owned(), image);
+            }
+        }
+    }
     pub fn get(&self, name: &str) -> Option<&Frame> {
         self.images.get(name)
     }

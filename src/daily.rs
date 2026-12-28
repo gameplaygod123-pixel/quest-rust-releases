@@ -123,7 +123,11 @@ fn button_color(v: &Templates, f: &Frame, (x, y): Point, purple: bool) -> bool {
 
 fn claim_all(v: &Templates, f: &Frame) -> Option<Point> {
     v.find(f, "daily/claim_all", (997, 1080, 1610, 1920), 0.89, true)
-        .filter(|&p| button_color(v, f, p, false))
+        // The white label covers most of the small button center. Check
+        // the green fill on both sides; a disabled grey button must fail.
+        .filter(|&(x, y)| {
+            [-99, 99].iter().all(|dx| button_color(v, f, (x + dx, y), false))
+        })
 }
 
 fn single_claims(v: &Templates, f: &Frame, page: Page) -> Vec<Point> {
@@ -259,7 +263,7 @@ fn glowing_tickets(v: &Templates, f: &Frame) -> Vec<Point> {
     let Some(icon) = v.get("daily/wheel_icon") else {
         return hits;
     };
-    let mut tiles = v.hits(f, icon, (311, 433, 1730, 1829), 0.86);
+    let mut tiles = v.hits(f, icon, (311, 943, 1730, 1829), 0.86);
     tiles.sort_by_key(|&(_, (_, y))| y);
     for (_, (_, y)) in tiles {
         if hits.iter().any(|&(_, cy): &Point| (cy - y).abs() < 55) {
@@ -390,7 +394,23 @@ fn wheel(s: &Screen, mut f: Frame, stop: Option<&Path>) -> Result<(Frame, u64)> 
         if !glowing_tickets(s.v, &f).is_empty() {
             continue;
         }
-        let before = stock(s.v, &f).context("หมุนลุ้นโชค -> อ่านตั๋วไม่ชัด หยุดก่อนกด")?;
+        // The ticket count can darken during the claim animation.
+        let Some((fresh, before)) = s.poll(3., 0.18, |next| {
+            if stopped(stop) {
+                return None;
+            }
+            stock(s.v, next).map(|n| (next.clone(), n))
+        })? else {
+            s.say("หมุนลุ้นโชค -> อ่านตั๋วไม่ชัด ข้ามวงล้อไปทำกิจกรรมอื่น");
+            return Ok((s.ensure_landscape()?, claims + spins));
+        };
+        f = fresh;
+        if stopped(stop) {
+            return Ok((f, claims + spins));
+        }
+        if !glowing_tickets(s.v, &f).is_empty() {
+            continue;
+        }
         if before == Stock::Empty {
             s.say(format!(
                 "หมุนลุ้นโชค -> ตั๋วหมด รับ {claims} รายการ หมุน {spins} ครั้ง"
@@ -398,19 +418,29 @@ fn wheel(s: &Screen, mut f: Frame, stop: Option<&Path>) -> Result<(Frame, u64)> 
             return Ok((f, claims + spins));
         }
         if !checked(s.v, &f) {
-            let p =
-                s.v.find(&f, "daily/wheel_unchecked", SKIP, 0.92, false)
-                    .context("หมุนลุ้นโชค -> ไม่ทราบสถานะ Skip")?;
-            if stopped(stop) {
+            // A missed tap leaves Skip unchecked. Never toggle again on an
+            // unknown state or let this optional control abort other tabs.
+            for _ in 0..2 {
+                if stopped(stop) || checked(s.v, &f) || stock(s.v, &f).as_ref() != Some(&before) {
+                    break;
+                }
+                let Some(p) = s.v.find(&f, "daily/wheel_unchecked", SKIP, 0.92, false) else {
+                    break;
+                };
+                s.tap(p)?;
+                if let Some(next) = s.poll(2.5, 0.2, |next| {
+                    (stopped(stop) || checked(s.v, next)).then(|| next.clone())
+                })? {
+                    f = next;
+                    break;
+                }
+                f = s.ensure_landscape()?;
+            }
+            if !checked(s.v, &f) {
+                s.say("หมุนลุ้นโชค -> ยังยืนยัน Skip ไม่ได้ ข้ามวงล้อไปทำกิจกรรมอื่น");
                 return Ok((f, claims + spins));
             }
-            s.tap(p)?;
-            s.say("หมุนลุ้นโชค -> เปิด Skip");
-            f = s
-                .poll(3., 0.25, |next| {
-                    (stopped(stop) || checked(s.v, next)).then(|| next.clone())
-                })?
-                .context("หมุนลุ้นโชค -> ยืนยัน Skip ไม่ได้")?;
+            s.say("หมุนลุ้นโชค -> ยืนยัน Skip แล้ว");
             continue;
         }
         wait(0.28);
@@ -418,10 +448,10 @@ fn wheel(s: &Screen, mut f: Frame, stop: Option<&Path>) -> Result<(Frame, u64)> 
         if stopped(stop) {
             return Ok((f, claims + spins));
         }
-        ensure!(
-            stock(s.v, &f).as_ref() == Some(&before) && checked(s.v, &f),
-            "หมุนลุ้นโชค -> ยอดตั๋วหรือ Skip ยังไม่นิ่ง"
-        );
+        if stock(s.v, &f).as_ref() != Some(&before) || !checked(s.v, &f) {
+            s.say("หมุนลุ้นโชค -> ยอดตั๋วหรือ Skip ยังไม่นิ่ง ข้ามวงล้อ");
+            return Ok((f, claims + spins));
+        }
         if !glowing_tickets(s.v, &f).is_empty() {
             continue;
         }
@@ -719,6 +749,7 @@ pub fn run(root: &Path, s: &Screen, stop: Option<&Path>, wheel_only: bool) -> Re
                     }
                 }
                 if selected(s.v, &f, &badge) {
+                    s.say(format!("กิจกรรมรายวัน -> ตรวจ {:?} แถว y={}", page(s.v, &f), badge.y));
                     if page(s.v, &f) == Page::Wheel {
                         wheel_seen = true;
                     }
@@ -772,6 +803,8 @@ pub fn run(root: &Path, s: &Screen, stop: Option<&Path>, wheel_only: bool) -> Re
             " (ถึงขีดจำกัดการสแกน)"
         }
     ));
+    ensure!(stopped(stop) || (reached_end && unresolved == 0),
+        "กิจกรรมรายวัน -> ยังตรวจไม่ครบหรือมีจุดแดงค้าง {unresolved} หัวข้อ ตรวจภาพใน shots");
     Ok(total)
 }
 
@@ -790,4 +823,52 @@ pub fn inspect(v: &Templates, f: &Frame) -> serde_json::Value {
         "individual": single_claims(v, f, kind),
         "loading": loading(v, f),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_activity_rewards() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let load = |key: &str| -> Result<Frame> {
+            let path = root.join(format!("tests/fixtures/daily_540/{key}.png"));
+            let raw = v.decode_image(&path)?;
+            assert_eq!((raw.width, raw.height), crate::viewport::HALF);
+            Ok(Frame {
+                width: 1920,
+                height: 1080,
+                bgr: crate::viewport::expand(&v, &raw.bgr, 3),
+            })
+        };
+        for (file, expected, all, singles) in [
+            ("online", Page::Online, true, 8),
+            ("standard", Page::Standard, true, 0),
+            ("green", Page::Standard, true, 3),
+            ("missions", Page::Standard, true, 5),
+            ("login", Page::Login, false, 1),
+            ("tree", Page::Tree, false, 1),
+            ("wheel", Page::Wheel, false, 3),
+            ("level", Page::Level, false, 0),
+        ] {
+            let f = load(file)?;
+            assert!(activity(&v, &f), "{file}");
+            assert_eq!(page(&v, &f), expected, "{file}");
+            assert_eq!(claim_all(&v, &f).is_some(), all, "{file}");
+            assert_eq!(single_claims(&v, &f, expected).len(), singles, "{file}");
+            if expected == Page::Wheel {
+                assert!(wheel_visible(&v, &f));
+                assert_eq!(stock(&v, &f), Some(Stock::Empty));
+                assert!(!checked(&v, &f));
+            }
+        }
+        for (file, left) in [("sweet", 3), ("left2", 2), ("left1", 1), ("left0", 0)] {
+            let f = load(file)?;
+            assert_eq!(sweet_left(&v, &f), Some(left), "{file}");
+        }
+        Ok(())
+    }
 }

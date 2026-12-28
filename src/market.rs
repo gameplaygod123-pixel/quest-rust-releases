@@ -241,7 +241,8 @@ fn corr(v: &Templates, source: &[u8], w: i32, h: i32, pattern: &Frame) -> f32 {
     v.best(&f, pattern, WHOLE, true).map(|x| x.0).unwrap_or(-1.)
 }
 fn classify(v: &Templates, prefix: &str, source: &[u8], w: i32, h: i32) -> Option<char> {
-    v.names(prefix)
+    let mut seven = -1.0_f32;
+    let (score, digit) = v.names(prefix)
         .into_iter()
         .filter_map(|name| {
             let digit = name.strip_prefix(prefix)?.chars().next()?;
@@ -249,10 +250,29 @@ fn classify(v: &Templates, prefix: &str, source: &[u8], w: i32, h: i32) -> Optio
                 return None;
             }
             let t = v.get(name)?;
-            Some((corr(v, source, w, h, t), digit))
+            let score = corr(v, source, w, h, t);
+            if digit == '7' {
+                seven = seven.max(score);
+            }
+            Some((score, digit))
         })
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|x| x.1)
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    if prefix == "money_digits/" {
+        // Bright scenery in the balance region can form digit-sized blobs.
+        if score < 0.50 {
+            return None;
+        }
+        // A blurred 7 can match 1. Check the top bar and the lack of a wide base.
+        if digit == '1' && score - seven < 0.05 && (w, h) == (24, 28) {
+            let width = |row: &[u8]| row.iter().filter(|&&p| p >= 150).count();
+            let top = source.chunks_exact(24).take(7).map(width).max()?;
+            let base = source.chunks_exact(24).rev().take(6).map(width).max()?;
+            if top >= 13 && base <= 9 {
+                return Some('7');
+            }
+        }
+    }
+    Some(digit)
 }
 pub fn read_gold(v: &Templates, f: &Frame) -> Option<u64> {
     if !landscape(f) {
@@ -325,14 +345,40 @@ pub fn read_price(v: &Templates, f: &Frame) -> Option<u64> {
     let region = crop(f, (335, 400, 1330, 1720));
     let (w, h) = (region.width as i32, region.height as i32);
     let g = v.gray(&region);
-    let m: Vec<u8> = g.iter().map(|&x| if x < 170 { 255 } else { 0 }).collect();
+    let native = v.get("price_digits/0").is_some();
+    let threshold = if native { 181 } else { 170 };
+    let m: Vec<u8> = g.iter().map(|&x| if x < threshold { 255 } else { 0 }).collect();
     let mut boxes = v.blobs(&m, w, h, 0, false);
     boxes.retain(|b| (15..=30).contains(&b.h) && (6..=20).contains(&b.w));
     boxes.sort_by_key(|b| b.x);
+    if native {
+        // The price is right-aligned and grouped by thousands. Reject missing digits.
+        let mut right = 364;
+        for (i, b) in boxes.iter().rev().enumerate() {
+            let gap = right - b.x - b.w;
+            if !(0..=6).contains(&gap) {
+                return None;
+            }
+            right -= if i % 3 == 2 { 24 } else { 15 };
+        }
+    }
     let mut out = String::new();
     for b in boxes {
         let glyph = v.resize(&gray_crop(&g, w, b), b.w, b.h, 1, 20, 28, false);
-        out.push(classify(v, "digits/", &glyph, 20, 28)?);
+        if native {
+            let mut scores = Vec::new();
+            for digit in 0..=9 {
+                let t = v.get(&format!("price_digits/{digit}"))?;
+                scores.push((corr(v, &glyph, 20, 28, t), digit));
+            }
+            scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if scores[0].0 < 0.70 || scores[0].0 - scores[1].0 < 0.07 {
+                return None;
+            }
+            out.push(char::from_digit(scores[0].1, 10)?);
+        } else {
+            out.push(classify(v, "digits/", &glyph, 20, 28)?);
+        }
     }
     out.parse().ok()
 }
@@ -619,4 +665,17 @@ pub fn draw_hits(mut f: Frame, hits: &[Hit], path: &Path) -> Result<()> {
         }
     }
     f.save_png(path)
+}
+
+#[test]
+#[ignore = "local price reference frames"]
+fn actual_price_samples() -> Result<()> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut v = Templates::load(&dir.join("templates"))?;
+    v.prepare_half_ui();
+    for value in [83000, 123456, 7890] {
+        let f = v.decode_image(&dir.join(format!("target/live-pr{value}-052.png")))?;
+        assert_eq!(read_price(&v, &f), Some(value));
+    }
+    Ok(())
 }

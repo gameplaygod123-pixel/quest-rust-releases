@@ -87,8 +87,8 @@ fn poll_zone<T>(
 ) -> Result<Option<T>> {
     let deadline = Instant::now() + Duration::from_secs_f64(seconds);
     loop {
-        let result = s.device.capture_with(|w, h, raw| {
-            ensure!((w, h) == (1920, 1080), "ความละเอียดต้องเป็น 1920x1080");
+        let result = s.device.capture_with(s.v, |w, h, raw| {
+            ensure!((w, h) == (1920, 1080), "ต้องใช้จอแนวนอน 1920×1080 หรือ 960×540");
             Ok(check(&ZoneShot::Renderer(raw)))
         });
         if let Ok(Some(value)) = result {
@@ -116,6 +116,15 @@ fn close_list(s: &Screen, f: &Frame) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn live_preview(s: &Screen) -> Result<()> {
+    let frame = open_list(s, None)?;
+    let count = (1..=10).filter(|&i| card(s.v, &frame, i).is_some()).count();
+    println!("zone cards visible: {count}");
+    close_list(s, &frame)?;
+    ensure!(count == 10, "expected all ten zone cards");
+    Ok(())
+}
 fn open_list(s: &Screen, stop: Option<&std::path::Path>) -> Result<Frame> {
     ensure!(!stopped(stop), "หยุดย้ายโซน");
     let mut frame = s.ensure_landscape()?;
@@ -137,7 +146,11 @@ fn open_list(s: &Screen, stop: Option<&std::path::Path>) -> Result<Frame> {
     let p = if initial.connection(s.v) {
         button(&initial)
     } else {
-        ensure!(s.in_field(&frame), "กรุณาอยู่ในสนามก่อนเปลี่ยนโซน");
+        if !s.in_field(&frame) {
+            frame = s.poll(3., 0.2, |f| {
+                (!stopped(stop) && s.in_field(f)).then(|| f.clone())
+            })?.context("กรุณาอยู่ในสนามก่อนเปลี่ยนโซน")?;
+        }
         let p =
             s.v.find(
                 &frame,
@@ -258,7 +271,7 @@ pub(crate) fn hud_zone(hud: &Frame) -> Option<i32> {
         digits[1][y] = bits as u32 & 1023;
     }
     if prefix_errors > 20 {
-        return None;
+        return half_size_zone(hud);
     }
     let read = |rows: &[u32; 15]| {
         let mut best = (u32::MAX, 0);
@@ -285,6 +298,67 @@ pub(crate) fn hud_zone(hud: &Frame) -> Option<i32> {
         1..=9 if trailing <= 3 => Some(first),
         _ => None,
     }
+}
+
+// At 960x540 a stroke spans roughly one source pixel. Compare luminance
+// against the existing glyph masks after the same 2:1 sampling and linear
+// expansion as the field HUD. Do not relax the native binary-mask thresholds.
+fn half_size_zone(hud: &Frame) -> Option<i32> {
+    let light = |x: usize, y: usize| {
+        let p = (46 * y + x) * 3;
+        *hud.bgr[p..p+3].iter().min().unwrap() as f32
+    };
+    let score = |start: usize, width: usize, mask: &[u32; 15]| {
+        let ink = |x: i32, y: i32| {
+            if !(0..width as i32).contains(&x) || !(0..15).contains(&y) {
+                return 0.0;
+            }
+            ((mask[y as usize] >> (width-1-x as usize)) & 1) as f32
+        };
+        let sample = |x, y| ink(x,y)+ink(x+1,y)+ink(x,y+1)+ink(x+1,y+1);
+        let (mut a,mut b,mut aa,mut bb,mut ab)=(0.,0.,0.,0.,0.);
+        for y in 0..15 {
+            for x in 0..width {
+                let dx = ((HUD.2 as usize + start + x) % 2) as i32;
+                let dy = (y % 2) as i32;
+                let (u,v) = (x as i32-dx, y as i32-dy);
+                let (nx,ny) = (u+4*dx-2, v+4*dy-2);
+                let glyph = 9.*sample(u,v)+3.*sample(nx,v)+3.*sample(u,ny)+sample(nx,ny);
+                let pixel = light(start+x,y);
+                a+=pixel;
+                b+=glyph;
+                aa+=pixel*pixel;
+                bb+=glyph*glyph;
+                ab+=pixel*glyph;
+            }
+        }
+        let n = (15*width) as f32;
+        if aa-a*a/n < n*15.*15. { return 0.; }
+        (ab-a*b/n) / ((aa-a*a/n)*(bb-b*b/n)).sqrt()
+    };
+    if !hud.bgr.chunks_exact(3).any(|p| p.iter().all(|&c| c>=180))
+        || score(0,25,&PREFIX)<0.68 { return None; }
+    let mut best = (0.0, 0);
+    let mut next: f32 = 0.0;
+    for n in 1..=9 {
+        let quality = score(26,10,&DIGITS[n]);
+        if quality > best.0 {
+            next=best.0;
+            best=(quality,n);
+        } else {
+            next=next.max(quality);
+        }
+    }
+    if best.0<0.80 || best.0-next<0.08 { return None; }
+    // A second digit can be dim after interpolation, even for zones 16 and 18.
+    if best.1 == 1 && score(36, 10, &DIGITS[0]) >= 0.80 {
+        return Some(10);
+    }
+    if DIGITS.iter().any(|digit| score(36, 10, digit) >= 0.50) {
+        return None;
+    }
+    if (0..15).any(|y| (37..46).any(|x| light(x,y)>=180.)) { return None; }
+    Some(best.1 as i32)
 }
 
 fn card(v: &Templates, f: &Frame, zone: i32) -> Option<Point> {
@@ -528,15 +602,21 @@ mod tests {
             ("zone_hud_9", Some(9)),
             ("zone_hud_10", Some(10)),
             ("battle_combo_0", None),
+            ("battle/0_life_change_2", None),
+            ("battle/0_life_change_6", None),
             ("zone_list_0", None),
         ] {
             let path = root.join(format!("shots/{file}.png"));
             if path.exists() {
-                assert_eq!(
-                    hud_zone(&crop(&v.decode_image(&path)?, HUD)),
-                    expected,
-                    "{file}"
-                );
+                let full = v.decode_image(&path)?;
+                assert_eq!(hud_zone(&crop(&full, HUD)), expected, "{file}");
+                let small = v.resize(&full.bgr, 1920, 1080, 3, 960, 540, true);
+                let expanded = Frame {
+                    width: 1920,
+                    height: 1080,
+                    bgr: v.resize(&small, 960, 540, 3, 1920, 1080, false),
+                };
+                assert_eq!(hud_zone(&crop(&expanded, HUD)), expected, "960x540: {file}");
             }
         }
         Ok(())
@@ -600,7 +680,7 @@ mod tests {
         let device = rt.device(crate::mumu::list_instances(&rt.root, true)?.remove(0));
         let v = Templates::load(&std::env::current_dir()?.join("templates"))?;
         for _ in 0..5 {
-            device.capture_with(|w, h, raw| {
+            device.capture_with(&v, |w, h, raw| {
                 ensure!((w, h) == (1920, 1080), "unexpected size");
                 compare(&v, &Frame::from_renderer(w, h, raw)?, raw);
                 Ok(())
@@ -620,8 +700,15 @@ mod tests {
         }
         let f = v.decode_image(&sample)?;
         assert_eq!(destination(&v, &f, 0), Some(1));
+        let small = v.resize(&f.bgr, 1920, 1080, 3, 960, 540, true);
+        let expanded = Frame {
+            width: 1920,
+            height: 1080,
+            bgr: v.resize(&small, 960, 540, 3, 1920, 1080, false),
+        };
         for n in 1..=10 {
             assert_eq!(destination(&v, &f, n), Some(n));
+            assert_eq!(destination(&v, &expanded, n), Some(n), "960x540: {n}");
             let p = card(&v, &f, n).unwrap();
             assert!(
                 same_card(p, (660 + 300 * ((n - 1) % 3), 397 + 165 * ((n - 1) / 3))),

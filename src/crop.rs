@@ -289,7 +289,8 @@ pub fn grab(args: &[String]) -> Result<()> {
                 .into_iter()
                 .find(|d| d.info.serial == *serial)
                 .context("ไม่พบ MuMu")?;
-            d.capture()?.save_png(out)?
+            let v = crate::vision::Templates::load_backend(&crate::root()?)?;
+            d.capture(&v)?.save_png(out)?
         }
         Source::Ld {
             root,

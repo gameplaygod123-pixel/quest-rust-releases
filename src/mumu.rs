@@ -1,5 +1,5 @@
 //! Native MuMu 12 renderer and manager interfaces.
-use crate::frame::Frame;
+use crate::{frame::Frame, viewport, vision::Templates};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use libloading::os::windows::Library;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,6 @@ const ROOT_HINTS: &[&str] = &[
     r"D:\MuMuPlayerGlobal-12.0",
     r"D:\MuMuPlayer-12.0",
 ];
-pub const EXPECTED_SIZE: (u32, u32) = (1920, 1080);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[link(name = "kernel32")]
@@ -621,18 +620,21 @@ impl Device {
         Ok(())
     }
 
-    pub fn capture(&self) -> Result<Frame> {
-        self.capture_with(Frame::from_renderer)
+    pub fn capture(&self, v: &Templates) -> Result<Frame> {
+        self.capture_with(v, Frame::from_renderer)
     }
 
     // Consume one renderer buffer while the session lock keeps the frame stable.
-    pub fn capture_with<T>(&self, read: impl FnOnce(u32, u32, &[u8]) -> Result<T>) -> Result<T> {
+    pub fn capture_with<T>(&self, v: &Templates, read: impl FnOnce(u32, u32, &[u8]) -> Result<T>) -> Result<T> {
         let mut session = self.locked()?;
         for retry in 0..2 {
             self.connect_locked(&mut session)?;
             let result = self.capture_locked(&mut session);
             match result {
-                Ok((w, h)) => return read(w, h, &session.rgba),
+                Ok((w, h)) => {
+                    let bytes = w as usize * h as usize * 4;
+                    return viewport::with_pixels(v, w, h, &session.rgba[..bytes], read);
+                }
                 Err(_) if retry == 0 => {
                     self.close_locked(&mut session);
                 }
@@ -667,9 +669,16 @@ impl Device {
         Ok((width, height))
     }
 
+    fn input_size(&self, session: &mut Session) -> Result<(u32, u32)> {
+        let previous = self.connect_locked(session)?;
+        let current = self.query_size(session)?;
+        ensure!(previous == current, "ขนาดจอเปลี่ยน กรุณาตรวจจออีกครั้ง");
+        Ok(current)
+    }
+
     pub fn tap(&self, x: i32, y: i32, hold: Duration) -> Result<()> {
         let mut s = self.locked()?;
-        self.connect_locked(&mut s)?;
+        let (x, y) = viewport::input(self.input_size(&mut s)?, (x, y))?;
         ensure!(
             unsafe { (self.runtime.sdk.touch_down)(s.handle, 0, x, y) } == 0,
             "touch down failed"
@@ -692,7 +701,9 @@ impl Device {
         steps: u32,
     ) -> Result<()> {
         let mut s = self.locked()?;
-        self.connect_locked(&mut s)?;
+        let size = self.input_size(&mut s)?;
+        let from = viewport::input(size, from)?;
+        let to = viewport::input(size, to)?;
         let sdk = &self.runtime.sdk;
         ensure!(steps > 0, "swipe requires at least one step");
         ensure!(
@@ -737,7 +748,10 @@ impl Device {
         hold: Duration,
     ) -> Result<()> {
         let mut session = self.locked()?;
-        self.connect_locked(&mut session)?;
+        let size = self.input_size(&mut session)?;
+        let from = viewport::input(size, from)?;
+        let to = viewport::input(size, to)?;
+        let attacks = attacks.iter().map(|&p| viewport::input(size, p)).collect::<Result<Vec<_>>>()?;
         let sdk = &self.runtime.sdk;
         let down = sdk
             .finger_down
@@ -756,7 +770,7 @@ impl Device {
                 "joystick finger move failed"
             );
             thread::sleep(before_taps);
-            for &(x, y) in attacks {
+            for (x, y) in attacks {
                 attack_pressed = true;
                 ensure!(
                     unsafe { down(handle, 0, 2, x, y) } == 0,

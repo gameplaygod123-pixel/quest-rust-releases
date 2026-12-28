@@ -14,7 +14,7 @@ pub fn wait(seconds: f64) {
     thread::sleep(Duration::from_secs_f64(seconds.max(0.0)));
 }
 pub fn landscape(f: &Frame) -> bool {
-    f.width == 1920 && f.height == 1080
+    (f.width, f.height) == crate::viewport::FULL
 }
 pub fn event_popup_close(v: &Templates, f: &Frame) -> Option<Point> {
     // The activity banner has a red X above a separate "ตรวจสอบ" button.
@@ -405,7 +405,7 @@ pub struct Screen<'a> {
 }
 impl Screen<'_> {
     pub fn shot(&self) -> Result<Frame> {
-        self.device.capture()
+        self.device.capture(self.v)
     }
     pub fn tap(&self, (x, y): Point) -> Result<()> {
         self.device.tap(x, y, Duration::from_millis(35))
@@ -450,7 +450,7 @@ impl Screen<'_> {
     }
     pub fn ensure_landscape(&self) -> Result<Frame> {
         let f = self.shot()?;
-        ensure!(landscape(&f), "ความละเอียดต้องเป็น 1920x1080");
+        ensure!(landscape(&f), "ต้องใช้จอแนวนอน 1920×1080 หรือ 960×540");
         Ok(f)
     }
     pub fn app_running(&self) -> bool {
