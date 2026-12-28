@@ -321,6 +321,33 @@ fn check_auto_samples() -> anyhow::Result<()> {
     Ok(())
 }
 
+// A 960x540 capture has already been upscaled. Compare the native AUTO
+// letter strokes and gaps at their fixed HUD position, independent of the map.
+fn half_auto_label(f: &Frame) -> Option<Point> {
+    const LABEL: [&[u8; 27]; 9] = [
+        b"689999888746888999987899998",
+        b"8aaaaaa9a95799aaabb979baaaa",
+        b"8aaaaaaaa95899999ba87ab99aa",
+        b"8aaaaaaaa958a9768b967aa779a",
+        b"8abaaaaaa958a9658b966aa679a",
+        b"8abaaaaaa968a9658b966aa679a",
+        b"8aa78aaaaa79a9658b966aa88aa",
+        b"8a968aaaababba658b956abaaba",
+        b"788568989aaa9854697558aaaa9",
+    ];
+    let mut samples = [(0.0, 0.0); 27 * 9];
+    for (y, row) in LABEL.iter().enumerate() {
+        for (x, &level) in row.iter().enumerate() {
+            let start = ((680 + 2*y) * f.width as usize + 1632 + 2*x) * 3;
+            let p = &f.bgr[start..start+3];
+            let brightness = p[0].min(p[1]).min(p[2]);
+            let reference = (level as char).to_digit(16)?;
+            samples[y * 27 + x] = (brightness as f32, reference as f32);
+        }
+    }
+    (crate::vision::hud_similarity(&samples) >= 0.91).then_some((1658, 688))
+}
+
 pub fn farm_auto(v: &Templates, f: &Frame) -> Option<AutoState> {
     if !landscape(f) {
         return None;
@@ -341,6 +368,9 @@ pub fn farm_auto(v: &Templates, f: &Frame) -> Option<AutoState> {
             let text = v.get("launch/farm_label")?;
             (688..=689).map(|cy| (1658, cy)).find(|&p| auto_letters(text, f, p))
         });
+    let field_label = field_label.or_else(|| {
+        if v.half_ui() { half_auto_label(f) } else { None }
+    });
     let (x, y) = field_label
         .or(label)
         .unwrap_or(if active.0 >= idle.0 { active.1 } else { idle.1 });
@@ -711,4 +741,23 @@ pub fn fmt(n: u64) -> String {
         result.push(c)
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn half_field_auto_and_zone() -> anyhow::Result<()> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut v = Templates::load(&root.join("templates"))?;
+    v.prepare_half_ui();
+    let samples = root.join("auto_samples");
+    if !samples.is_dir() { return Ok(()); }
+    for prefix in ["", "b"] {
+        for n in 1..=10 {
+            let f = v.decode_image(&samples.join(format!("{prefix}{n}.png")))?;
+            let expected = if n == 7 { AutoState::On((1658,688)) } else { AutoState::Off((1658,688)) };
+            assert_eq!(farm_auto(&v, &f), Some(expected), "{prefix}{n}");
+            assert_eq!(crate::zone::hud_zone(&crop(&f, crate::zone::HUD)), Some(n), "{prefix}{n}");
+        }
+    }
+    Ok(())
 }

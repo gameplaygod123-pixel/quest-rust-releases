@@ -719,3 +719,23 @@ pub fn gray_crop(data: &[u8], w: i32, b: Blob) -> Vec<u8> {
         })
         .collect()
 }
+
+// Compare small translucent HUD glyphs after subtracting the local background.
+pub(crate) fn hud_similarity(samples: &[(f32, f32)]) -> f32 {
+    let n = samples.len() as f32;
+    if n == 0.0 { return 0.0; }
+    let a = samples.iter().map(|p| p.0).sum::<f32>() / n;
+    let b = samples.iter().map(|p| p.1).sum::<f32>() / n;
+    let mut aa = 0.0;
+    let mut bb = 0.0;
+    let mut ab = 0.0;
+    for &(pixel, glyph) in samples {
+        let x = pixel - a;
+        let y = glyph - b;
+        aa += x*x;
+        bb += y*y;
+        ab += x*y;
+    }
+    if aa < n * 12.0 * 12.0 || bb == 0.0 { return 0.0; }
+    ab / (aa * bb).sqrt()
+}

@@ -300,6 +300,20 @@ pub(crate) fn hud_zone(hud: &Frame) -> Option<i32> {
     }
 }
 
+// Each row stores five 4-bit brightness samples of the 960x540 HUD font.
+const SMALL_DIGITS: [[u32; 8]; 10] = [
+    [0x7abb8, 0x9bcca, 0xbbabb, 0xca9ab, 0xca9ab, 0xbbabb, 0xabdda, 0x89ba8], // 0
+    [0x79b85, 0x8bda6, 0x69db6, 0x58cb6, 0x58cb6, 0x79db7, 0xaceda, 0x9abb9], // 1
+    [0x8aba8, 0x9bbba, 0x678bb, 0x469bb, 0x57bb9, 0x8acb8, 0xbddcb, 0xabba9], // 2
+    [0x8aba8, 0x9bcca, 0x68abb, 0x7acca, 0x79bca, 0x899bc, 0xbcccb, 0x9aaa8], // 3
+    [0x469a8, 0x58bca, 0x7abca, 0x9cbba, 0xbdccb, 0xbcddc, 0x88aba, 0x66798], // 4
+    [0x7abb9, 0x9ccba, 0x9ca97, 0x9cbba, 0x8aacc, 0x898bc, 0xacccb, 0x9aaa8], // 5
+    [0x69aba, 0x8bbba, 0xaca98, 0xacbba, 0xacbcc, 0xacabc, 0xacccc, 0x89aa9], // 6
+    [0x9bbba, 0x9bcdb, 0x68aba, 0x57bb8, 0x58ca6, 0x68ca6, 0x89ca5, 0x78a96], // 7
+    [0x9aba9, 0xacbcb, 0xacabb, 0x9ccca, 0x9bccb, 0xacabc, 0xbdccc, 0x9aaa9], // 8
+    [0x8ab98, 0xacbba, 0xac9bc, 0xacbcc, 0x8bacc, 0x899bb, 0xaccba, 0x9aa97], // 9
+];
+
 // At 960x540 a stroke spans roughly one source pixel. Compare luminance
 // against the existing glyph masks after the same 2:1 sampling and linear
 // expansion as the field HUD. Do not relax the native binary-mask thresholds.
@@ -349,9 +363,35 @@ fn half_size_zone(hud: &Frame) -> Option<i32> {
             next=next.max(quality);
         }
     }
-    if best.0<0.80 || best.0-next<0.08 { return None; }
+    // The native small font differs from a downsampled desktop mask.
+    // Only use the native shapes with a clear winner and a matching ZN prefix.
+    let native = |offset: usize| {
+        let mut winner = (0.0, 0);
+        let mut runner_up: f32 = 0.0;
+        for (n, digit) in SMALL_DIGITS.iter().enumerate() {
+            let mut samples = [(0.0, 0.0); 40];
+            for (row, bits) in digit.iter().enumerate() {
+                for col in 0..5 {
+                    let shade = (bits >> (4 * (4 - col))) & 15;
+                    samples[row*5+col] = (light(offset + col*2, row*2), shade as f32);
+                }
+            }
+            let quality = crate::vision::hud_similarity(&samples);
+            if quality > winner.0 {
+                runner_up = winner.0;
+                winner = (quality, n);
+            } else {
+                runner_up = runner_up.max(quality);
+            }
+        }
+        (winner.0 >= 0.90 && winner.0 - runner_up >= 0.06).then_some(winner.1)
+    };
+    if best.0 < 0.80 || best.0 - next < 0.08 {
+        if best.0 < 0.72 || native(27) != Some(best.1) { return None; }
+    }
     // A second digit can be dim after interpolation, even for zones 16 and 18.
-    if best.1 == 1 && score(36, 10, &DIGITS[0]) >= 0.80 {
+    if best.1 == 1 && (score(36, 10, &DIGITS[0]) >= 0.80
+        || (score(36, 10, &DIGITS[0]) >= 0.68 && native(37) == Some(0))) {
         return Some(10);
     }
     if DIGITS.iter().any(|digit| score(36, 10, digit) >= 0.50) {
@@ -407,12 +447,40 @@ fn selected_zone(s: &Screen, f: &Frame, zone: i32) -> bool {
 }
 
 fn selected_in(v: &Templates, f: &Frame, region: Region, zone: i32) -> bool {
-    card_in(v, f, region, zone)
-        .zip(
-            v.find(f, "channel/zone_selected", region, 0.88, false)
-                .map(|(x, y)| (x - 80, y + 63)),
-        )
-        .is_some_and(|(p, q)| same_card(p, q))
+    let Some((x, y)) = v.find(f, "channel/zone_selected", region, 0.88, false) else {
+        return false;
+    };
+    // The selected tile turns grey. Match its label locally and reject ambiguous digits.
+    let label = (x - 144, y - 18);
+    let area = ((label.1 - 30).max(0), label.1 + 30, (label.0 - 60).max(0), label.0 + 60);
+    let score = |n| {
+        let template = v.get(&format!("channel/zn_{n}"))?;
+        v.best(f, template, area, true)
+    };
+    let Some((confidence, p)) = score(zone) else { return false };
+    confidence >= 0.93
+        && same_card(p, label)
+        && (1..=10).filter(|&n| n != zone).all(|n| {
+            score(n).is_none_or(|(other, _)| confidence > other + 0.01)
+        })
+}
+
+const MOVE_REGION: Region = (875, 970, 780, 1140);
+
+fn enabled_move(v: &Templates, shot: &ZoneShot) -> Option<Point> {
+    let button = shot.area(MOVE_REGION);
+    let (x, y) = v.find(&button, "channel/zone_move_button", WHOLE, 0.85, false)?;
+    // Check both yellow wings of the enabled button, away from the white label.
+    for dx in [-100, 100] {
+        let wing = (y - 10, y + 10, x + dx - 15, x + dx + 15);
+        let yellow = pixels(&button, wing)
+            .filter(|p| p[2] >= 200 && p[1] >= 145 && p[0] < 100)
+            .count();
+        if yellow < 450 {
+            return None;
+        }
+    }
+    Some((x + MOVE_REGION.2, y + MOVE_REGION.0))
 }
 
 // The game lays out consecutive numbers in three columns. Only wrap when
@@ -511,24 +579,23 @@ fn change(s: &Screen, stop: Option<&std::path::Path>) -> Result<u64> {
     }
     ensure!(!stopped(stop), "หยุดย้ายโซน");
     s.tap((target.0, target.1 - 50))?;
-    let move_button = poll_zone(s, 2.0, 0.15, |shot| {
-        if !shot.list(s.v) {
+    let mut selection_seen = false;
+    let move_button = poll_zone(s, 3.0, 0.15, |shot| {
+        if stopped(stop) || !shot.list(s.v) {
             return None;
         }
         let cards = shot.area(LIST);
         if !selected_in(s.v, &cards, WHOLE, zone) {
             return None;
         }
-        shot.find(
-            s.v,
-            "channel/zone_move_button",
-            (875, 970, 780, 1140),
-            0.90,
-            false,
-        )
-    })?
-    .with_context(|| format!("ยืนยันการเลือกหรือหาปุ่มย้าย ZN.{zone} ไม่สำเร็จ"))?;
+        selection_seen = true;
+        enabled_move(s.v, shot)
+    })?;
     ensure!(!stopped(stop), "หยุดย้ายโซน");
+    ensure!(selection_seen, "ไม่พบรอยเท้าตรงเลข ZN.{zone} หลังเลือก");
+    let move_button = move_button.with_context(|| format!("เลือก ZN.{zone} แล้ว แต่ปุ่มย้ายยังไม่พร้อม"))?;
+    ensure!(!stopped(stop), "หยุดย้ายโซน");
+    s.say(format!("ยืนยัน ZN.{zone} แล้ว กดปุ่มย้ายที่ {move_button:?}"));
     s.tap(move_button)?;
     let mut matches = 0;
     let confirmed = poll_zone(s, 12.0, 0.25, |shot| {
@@ -740,6 +807,42 @@ mod tests {
         }
         assert!(card(&v, &bottom, 1).is_none());
         assert!(card(&v, &bottom, 10).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn selected_zone_and_enabled_move() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let v = Templates::load(&root.join("templates"))?;
+        for n in 2..=5 {
+            let path = root.join(format!("shots/index{n}.png"));
+            if !path.exists() {
+                continue;
+            }
+            let f = v.decode_image(&path)?;
+            let small = v.resize(&f.bgr, 1920, 1080, 3, 960, 540, true);
+            let expanded = Frame {
+                width: 1920,
+                height: 1080,
+                bgr: v.resize(&small, 960, 540, 3, 1920, 1080, false),
+            };
+            for field in [&f, &expanded] {
+                let shot = ZoneShot::Full(field);
+                assert!(shot.list(&v));
+                let cards = shot.area(LIST);
+                assert!(selected_in(&v, &cards, WHOLE, n), "ZN.{n}");
+                assert!(!selected_in(&v, &cards, WHOLE, n + 1));
+                assert!(enabled_move(&v, &shot).is_some_and(|(x,y)| {
+                    (x - 960).abs() <= 4 && (y - 921).abs() <= 6
+                }));
+                let mut disabled = field.clone();
+                for p in disabled.bgr.chunks_exact_mut(3) {
+                    let grey = p[1];
+                    p.fill(grey);
+                }
+                assert_eq!(enabled_move(&v, &ZoneShot::Full(&disabled)), None);
+            }
+        }
         Ok(())
     }
 }
