@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod native;
+
 const LIMIT: u32 = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
@@ -29,18 +31,15 @@ impl Item {
             Self::Mp => 10_000,
         }
     }
-    fn stock(self, v: &Templates, f: &Frame) -> Option<u32> {
-        let (cx, icon, region) = match self {
-            Self::Hp => (637, "supply/hp", (1008, 1061, 610, 674)),
-            Self::Mp => (726, "supply/mp", (999, 1057, 701, 761)),
+    fn icon(self, v: &Templates, f: &Frame) -> bool {
+        let (icon, region) = match self {
+            Self::Hp => ("supply/hp", (1008, 1061, 610, 674)),
+            Self::Mp => ("supply/mp", (999, 1057, 701, 761)),
         };
-        if !landscape(f)
-            || (v.find(f, icon, region, 0.70, false).is_none()
-                && v.find(f, &self.key("field"), region, 0.91, false).is_none())
-        {
-            return None;
-        }
-        number(v, f, cx)
+        landscape(f)
+            && (v.contains(f, icon, region, 0.70)
+                || v.contains(f, &self.key("field"), region, 0.91)
+                || (v.half_ui() && self == Item::Mp && mp_bottle(v, f, region)))
     }
     fn panel(self, v: &Templates, f: &Frame) -> bool {
         v.find(f, &self.key("title"), (64, 228, 601, 1026), 0.965, false)
@@ -62,96 +61,102 @@ impl Item {
             && !keypad(v, f)
     }
 }
-// Isolate the white HUD strokes from coloured scenery. The cooldown
-// overlay dims strokes locally, so compare a second, contrast-limited crop.
-fn stock_mask(f: &Frame, cx: i32) -> Frame {
-    let mut bgr = Vec::with_capacity(90 * 27 * 3);
-    for p in pixels(f, (975, 1002, cx - 45, cx + 45)) {
-        let light = p[0].min(p[1]).min(p[2]);
-        let ink = light.saturating_sub(43).saturating_mul(3);
-        bgr.extend_from_slice(&[ink; 3]);
+
+fn mp_bottle(v: &Templates, f: &Frame, region: Region) -> bool {
+    const KEYS: [&str; 3] = ["supply/mp_bottle", "supply/mp_shaded", "supply/mp_dark"];
+    if KEYS.iter().any(|key| v.contains(f, key, region, 0.94)) {
+        return true;
     }
-    Frame { width: 90, height: 27, bgr }
-}
-// Centers are fixed, but the HUD centers the full string and reduces the
-// letter spacing for five digits. Validate the whole label, including commas.
-fn number(v: &Templates, f: &Frame, cx: i32) -> Option<u32> {
-    if !landscape(f) { return None; }
-    let mask = stock_mask(f, cx);
-    let mut results = vec![];
-    for layout in [
-        &[0i32][..],
-        &[-8, 8],
-        &[-17, 0, 17],
-        &[-30, -4, 13, 30],
-        &[-35, -19, 4, 20, 35],
-    ] {
-        let mut n = 0u32;
-        let mut quality = 1.0f32;
-        let mut valid = true;
-        for &offset in layout {
-            let mid = cx + offset;
-            let r = (975, 1002, mid - 9, mid + 10);
-            let area = (0, 27, 45 + offset - 9, 45 + offset + 10);
-            let mut top = (-1f32, 0);
-            let mut second = -1f32;
-            for d in 0..=9 {
-                let glyph = v.get(&format!("supply/n{d}"))?;
-                let (mut score, _) = v.best(f, glyph, r, true)?;
-                if layout.len() == 5 && d != 7 {
-                    if let Some((other, _)) = v.best(f, v.get(&format!("supply/alt{d}"))?, r, true)
-                    {
-                        score = score.max(other);
-                    }
-                }
-                if layout.len() == 5 && offset == -19 && d == 7 {
-                    if let Some((alt, _)) = v.best(f, v.get("supply/compact7")?, r, true) {
-                        score = score.max(alt);
-                    }
-                }
-                if let Some((contrast, _)) = v.best(&mask, glyph, area, true) {
-                    score = score.max(contrast);
-                }
-                if score > top.0 {
-                    second = top.0;
-                    top = (score, d);
-                } else {
-                    second = second.max(score);
-                }
+    // The cooldown multiplies all three colour channels by nearly the
+    // same factor. Compare their ratios on the bottle, excluding scenery.
+    let normalize = |mut patch: Frame| {
+        for pixel in patch.bgr.chunks_exact_mut(3) {
+            let scale = 1 + u16::from(pixel[0].max(pixel[1]).max(pixel[2]));
+            for channel in pixel {
+                *channel = (255 * u16::from(*channel) / scale) as u8;
             }
-            if top.0 < 0.79 || top.0 - second < 0.028 {
-                valid = false;
+        }
+        patch
+    };
+    let bottle = normalize(crop(f, (1009, 1047, 708, 746)));
+    KEYS.iter().filter_map(|key| v.get(key)).any(|reference| {
+        let reference = normalize(crop(reference, (0, 38, 0, 38)));
+        v.best(&bottle, &reference, WHOLE, false).is_some_and(|(q, _)| q >= 0.93)
+    })
+}
+
+// Read the labels from the untouched renderer frame. Only template matching
+// uses the expanded copy. The icon, digits and AUTO state belong to one capture.
+fn expanded(v: &Templates, raw: &Frame) -> Option<Frame> {
+    ((raw.width, raw.height) == crate::viewport::HALF).then(|| Frame {
+        width: 1920,
+        height: 1080,
+        bgr: crate::viewport::expand(v, &raw.bgr, 3),
+    })
+}
+
+struct Sample {
+    raw: Frame,
+    numbers: [Option<u32>; 2],
+    counts: [Option<u32>; 2],
+    auto_on: bool,
+}
+
+fn stock(v: &Templates, hud: &Frame, raw: &Frame) -> ([Option<u32>; 2], [Option<u32>; 2]) {
+    let numbers = ITEMS.map(|item| native::read(raw, item));
+    let counts = std::array::from_fn(|i| numbers[i].filter(|_| ITEMS[i].icon(v, hud)));
+    (numbers, counts)
+}
+
+impl Sample {
+    fn read(v: &Templates, raw: Frame) -> Self {
+        let large = expanded(v, &raw);
+        let hud = large.as_ref().unwrap_or(&raw);
+        let (numbers, counts) = stock(v, hud, &raw);
+        let auto_on = matches!(farm_auto(v, hud), Some(AutoState::On(_)));
+        Self { raw, numbers, counts, auto_on }
+    }
+
+    fn capture(s: &Screen) -> Result<Self> {
+        let raw = s.device.capture_native()?;
+        let size = if s.v.half_ui() { crate::viewport::HALF } else { crate::viewport::FULL };
+        ensure!((raw.width, raw.height) == size, "ขนาดจอเปลี่ยน งดเติมยา");
+        Ok(Self::read(s.v, raw))
+    }
+
+    // Only retry the initial stock check. Purchase confirmation still
+    // requires three consecutive clear frames, with no skipped samples.
+    fn retry_unreadable(&mut self, s: &Screen, stop: Option<&Path>, index: usize) -> Result<u8> {
+        let mut retries = 0;
+        while self.auto_on && self.counts[index].is_none() && retries < 4 {
+            wait(0.32);
+            if stopped(stop) {
                 break;
             }
-            quality = quality.min(top.0);
-            n = n * 10 + top.1;
+            *self = Self::capture(s)?;
+            retries += 1;
         }
-        if !valid || (layout.len() > 1 && n < 10u32.pow(layout.len() as u32 - 1)) {
-            continue;
-        }
-        if layout.len() <= 3 {
-            let high = cx + layout.last()? + 9;
-            let low = cx + layout[0] - 9;
-            // Never treat a clipped thousands group as a small stock.
-            let spill = |r| {
-                pixels(f, r)
-                    .filter(|p| p.iter().all(|&c| c >= 155) && p[0].abs_diff(p[2]) < 32)
-                    .count()
-            };
-            if (n < LIMIT && quality < 0.88)
-                || spill((977, 999, cx - 41, low)) > 10
-                || spill((977, 999, high, cx + 41)) > 10
-            {
-                continue;
-            }
-        }
-        results.push((layout.len(), n, quality));
+        Ok(retries)
     }
-    if results.iter().any(|(_, n, _)| *n < LIMIT) && results.len() != 1 {
-        return None;
-    }
-    results.last().map(|&(_, n, _)| n)
 }
+
+// Diagnostics perform no taps, even when all three samples are below LIMIT.
+pub fn read_only(s: &Screen) -> Result<u64> {
+    for i in 0..3 {
+        if i > 0 {
+            wait(0.55);
+        }
+        let frame = Sample::capture(s)?;
+        let [hp, mp] = [0, 1].map(|index| match (frame.counts[index], frame.numbers[index]) {
+            (Some(n), _) => n.to_string(),
+            (None, Some(n)) => format!("ช่องแสดง {n} แต่ยืนยันชนิดยาไม่ได้ งดซื้อ"),
+            (None, None) => "ไม่ชัด".to_owned(),
+        });
+        s.say(format!("ตรวจยาอย่างเดียว รอบ {} HP={hp} MP={mp}", i+1));
+    }
+    Ok(3)
+}
+
 fn calc_button(v: &Templates, f: &Frame) -> Option<Point> {
     let r = (769, 896, 1164, 1310);
     v.find(f, "supply/key_start", r, 0.94, false)
@@ -161,10 +166,20 @@ fn keypad(v: &Templates, f: &Frame) -> bool {
     v.find(f, "supply/pad", (332, 1007, 1360, 1866), 0.96, false)
         .is_some()
 }
-pub fn inspect(v: &Templates, f: &Frame) -> serde_json::Value {
-    serde_json::json!({"quantity_clear":quantity_clear(f),"entered":entered(v,f),"hp_num":number(v,f,637),"hp_icon":v.score(f,"supply/hp",(1008,1061,610,674)),"hp":Item::Hp.stock(v,f),"mp":Item::Mp.stock(v,f),"mp_num":number(v,f,726),"mp_icon":v.score(f,"supply/mp",(999,1057,701,761)),
-    "hp_panel":Item::Hp.panel(v,f),"mp_panel":Item::Mp.panel(v,f),"empty":v.score(f,"supply/empty",(683,760,867,1054)),
-    "hp_quote":Item::Hp.valid_quote(v,f),"mp_quote":Item::Mp.valid_quote(v,f),"pad":keypad(v,f)})
+pub fn inspect(v: &Templates, raw: &Frame) -> serde_json::Value {
+    let large = expanded(v, raw);
+    let f = large.as_ref().unwrap_or(raw);
+    let ([hp_num, mp_num], [hp, mp]) = stock(v, f, raw);
+    serde_json::json!({
+        "quantity_clear": quantity_clear(f), "entered": entered(v, f),
+        "hp_num": hp_num, "hp_icon": v.score(f,"supply/hp",(1008,1061,610,674)),
+        "mp_num": mp_num, "mp_icon": v.score(f,"supply/mp",(999,1057,701,761)),
+        "hp": hp, "mp": mp,
+        "hp_panel": Item::Hp.panel(v,f), "mp_panel": Item::Mp.panel(v,f),
+        "empty": v.score(f,"supply/empty",(683,760,867,1054)),
+        "hp_quote": Item::Hp.valid_quote(v,f), "mp_quote": Item::Mp.valid_quote(v,f),
+        "pad": keypad(v,f)
+    })
 }
 fn check(stop: Option<&Path>) -> Result<()> {
     ensure!(!stopped(stop), "หยุดเติมยาแล้ว");
@@ -184,8 +199,9 @@ fn touch(s: &Screen, p: Point, stop: Option<&Path>) -> Result<()> {
     Ok(())
 }
 fn shop(v: &Templates, f: &Frame) -> bool {
-    v.find(f, "supply/header", (0, 114, 0, 460), 0.95, false)
-        .is_some()
+    // MuMu's floating controller can cover the basket beside the title.
+    ["supply/header", "supply/header_text"].iter().any(|key|
+        v.contains(f, key, (0, 114, 0, 460), 0.95))
         && v.find(f, "supply/close", (0, 118, 1777, 1916), 0.95, false)
             .is_some()
 }
@@ -334,9 +350,27 @@ fn back_to_field(s: &Screen, stop: Option<&Path>) -> Result<()> {
     bail!("ยังไม่พบสนามหลังปิดร้าน")
 }
 
+fn selected_tab(v: &Templates, f: &Frame, item: Item) -> bool {
+    if v.contains(f, &item.key("tab"), (120, 217, 258, 692), 0.93) {
+        return true;
+    }
+    // Announcements can obscure both labels. The selected tab still has a
+    // red underline, while the same strip under the other tab stays white.
+    let (active, inactive) = match item {
+        Item::Hp => (360, 585),
+        Item::Mp => (585, 360),
+    };
+    let strip = |cx| pixels(f, (216, 219, cx - 90, cx + 90));
+    let required = 3 * 180 * 95 / 100;
+    strip(active)
+        .filter(|p| p[2] >= 205 && p[1].abs_diff(p[0]) <= 15 && p[0].max(p[1]) <= 125)
+        .count() >= required
+        && strip(inactive).filter(|p| p.iter().all(|&c| c >= 230)).count() >= required
+}
+
 fn list(s: &Screen, stop: Option<&Path>, item: Item) -> Result<Frame> {
     // The field AUTO may appear before the menu finishes fading in.
-    let r = (333, 470, 1428, 1572);
+    let r = crate::exchange::GENERAL_SHOP;
     let start = see(s, stop, |f| {
         landscape(f)
             && (s.in_field(f) || farm_auto(s.v, f).is_some()
@@ -358,7 +392,7 @@ fn list(s: &Screen, stop: Option<&Path>, item: Item) -> Result<Frame> {
             .context("ไม่พบร้านค้าทั่วไป")?,
         stop,
     )?;
-    let f = see(s, stop, |f| shop(s.v, f)).context("ตรวจหน้าร้านค้าทั่วไปไม่ผ่าน")?;
+    see(s, stop, |f| shop(s.v, f)).context("ตรวจหน้าร้านค้าทั่วไปไม่ผ่าน")?;
     let tab = match item {
         Item::Hp => (360, 170),
         Item::Mp => (585, 170),
@@ -370,9 +404,7 @@ fn list(s: &Screen, stop: Option<&Path>, item: Item) -> Result<Frame> {
     };
     let key = item.key("item");
     let f = see(s, stop, |f| {
-        shop(s.v, f)
-            && s.seen(f, &item.key("tab"), (120, 217, 258, 692), 0.93)
-            && s.seen(f, &key, r, 0.96)
+        shop(s.v, f) && selected_tab(s.v, f, item) && s.seen(f, &key, r, 0.96)
     })?;
     let p = s.find(&f, &key, r, 0.96).context("ไม่พบสินค้า")?;
     touch(s, (p.0 + 120, p.1 + 35), stop)?;
@@ -396,7 +428,12 @@ fn leave(s: &Screen, stop: Option<&Path>) -> Result<Frame> {
             .context("ไม่พบปิดร้าน")?,
         stop,
     )?;
-    see(s, stop, |f| farm_auto(s.v, f).is_some())
+    // AUTO may be obscured or manually disabled during a preview.
+    see(s, stop, |f| {
+        !shop(s.v, f) && !potion_dialog(s.v, f)
+            && (farm_auto(s.v, f).is_some()
+                || (s.in_field(f) && s.seen(f, "supply/menu", (0, 84, 1824, 1918), 0.92)))
+    })
 }
 
 pub fn preview(s: &Screen, stop: Option<&Path>) -> Result<u64> {
@@ -426,7 +463,7 @@ pub fn preview(s: &Screen, stop: Option<&Path>) -> Result<u64> {
 }
 
 // One transaction at a time per device. A pending file is created atomically
-// before the only purchase tap, so even a crash or reconnect cannot retry it.
+// before tapping. A restart must reconcile the order before any later retry.
 pub struct Refill {
     next: Instant,
     recovering: bool,
@@ -589,11 +626,15 @@ impl Refill {
         &mut self,
         root: &Path,
         s: &Screen,
-        f: &Frame,
         stop: Option<&Path>,
     ) -> Result<bool> {
         let now = Instant::now();
         if now < self.next || stopped(stop) {
+            return Ok(false);
+        }
+        let mut sample = Sample::capture(s)?;
+        if !sample.auto_on {
+            self.next = now + Duration::from_secs(1);
             return Ok(false);
         }
         for (index, item) in ITEMS.into_iter().enumerate() {
@@ -601,30 +642,20 @@ impl Refill {
             if self.failed[index].is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
                 continue;
             }
-            let mut reading = item.stock(s.v, f);
-            if reading.is_none() {
-                for _ in 0..4 {
-                    wait(0.32);
-                    if stopped(stop) {
-                        return Ok(false);
-                    }
-                    let next = s.ensure_landscape()?;
-                    if !matches!(farm_auto(s.v, &next), Some(AutoState::On(_))) {
-                        return Ok(true);
-                    }
-                    reading = item.stock(s.v, &next);
-                    if reading.is_some() {
-                        break;
-                    }
-                }
+            sample.retry_unreadable(s, stop, index)?;
+            if stopped(stop) {
+                return Ok(false);
             }
-            let Some(n) = reading else {
+            if !sample.auto_on {
+                return Ok(true);
+            }
+            let Some(n) = sample.counts[index] else {
                 if !self.reported[index] {
                     s.say(format!(
                         "เติมยา -> อ่านจำนวน {} หรือไอคอนไม่ชัด ข้ามการซื้อ",
                         item.name()
                     ));
-                    save_issue(root, s, item, f, "stock");
+                    save_issue(root, s, item, &sample.raw, "stock");
                     self.reported[index] = true;
                 }
                 continue;
@@ -651,9 +682,11 @@ impl Refill {
                     if stopped(stop) {
                         return Ok(false);
                     }
-                    let next = s.ensure_landscape()?;
-                    if matches!(farm_auto(s.v, &next), Some(AutoState::On(_)))
-                        && item.stock(s.v, &next).is_some_and(|m| credited(prior.before, item.amount(), n, m))
+                    sample = Sample::capture(s)?;
+                    if !sample.auto_on {
+                        return Ok(true);
+                    }
+                    if sample.counts[index].is_some_and(|m| credited(prior.before, item.amount(), n, m))
                         && std::fs::read_to_string(&lock).ok() == pending
                     {
                         std::fs::remove_file(&lock)?;
@@ -695,28 +728,28 @@ impl Refill {
             if pending.is_some() {
                 s.say(format!("เติมยา -> รายการ {} เกิน 10 นาที ตรวจยอดต่ำซ้ำก่อนเติม", item.name()));
             }
-            let mut samples = [Some(n), None, None];
-            // Cooldown shadows can hide a glyph for several consecutive
-            // frames. Ignore unreadable samples, but never ignore a conflict.
-            let mut count = 1;
+            // Never bridge obscured frames. Require three consecutive reads
+            // and abort the whole burst on any increase or large drop.
+            let mut samples = [None, None, Some(n)];
             let mut last_read = n;
             for _ in 0..6 {
                 wait(0.55);
                 if stopped(stop) {
                     return Ok(false);
                 }
-                let f = s.ensure_landscape()?;
-                if !matches!(farm_auto(s.v, &f), Some(AutoState::On(_))) {
+                sample = Sample::capture(s)?;
+                if !sample.auto_on {
                     return Ok(true);
                 }
-                let Some(value) = item.stock(s.v, &f) else { continue };
+                samples.rotate_left(1);
+                samples[2] = sample.counts[index];
+                let Some(value) = samples[2] else { continue };
                 if value > last_read || n.saturating_sub(value) > 4 {
+                    samples = [None; 3];
                     break;
                 }
                 last_read = value;
-                samples[count] = Some(value);
-                count += 1;
-                if count == samples.len() {
+                if low(samples).is_some() {
                     break;
                 }
             }
@@ -728,8 +761,8 @@ impl Refill {
                 continue;
             };
             s.say(format!(
-                "เติมยา -> ยืนยัน {} 3 ภาพ {n} → {} → {before} ชิ้น กำลังไปร้านค้าทั่วไป",
-                item.name(), samples[1].unwrap_or(before)
+                "เติมยา -> ยืนยัน {} 3 ภาพ {} → {} → {before} ชิ้น กำลังไปร้านค้าทั่วไป",
+                item.name(), samples[0].unwrap_or(before), samples[1].unwrap_or(before)
             ));
             let second = match list(s, stop, item) {
                 Ok(frame) => frame,
@@ -775,8 +808,8 @@ impl Refill {
                 item.amount()
             ));
             wait(1.2);
-            let field = match leave(s, stop) {
-                Ok(f) => f,
+            match leave(s, stop) {
+                Ok(_) => (),
                 Err(err) => {
                     self.recovering = true;
                     self.blocked[index] = true;
@@ -787,15 +820,12 @@ impl Refill {
                     return Ok(true);
                 }
             };
-            let mut prev = item.stock(s.v, &field);
+            let mut prev = None;
             for _ in 0..18 {
                 wait(0.45);
                 check(stop)?;
-                let now = s.ensure_landscape()?;
-                if farm_auto(s.v, &now).is_none() {
-                    continue;
-                }
-                let after = item.stock(s.v, &now);
+                let now = Sample::capture(s)?;
+                let after = now.counts[index].filter(|_| now.auto_on);
                 if let (Some(a), Some(b)) = (prev, after) {
                     if credited(before, item.amount(), a, b) {
                         std::fs::remove_file(&lock)?;
@@ -808,9 +838,7 @@ impl Refill {
                         return Ok(true);
                     }
                 }
-                if after.is_some() {
-                    prev = after;
-                }
+                prev = after;
             }
             s.say(format!(
                 "เติมยา -> ยังยืนยันยอด {} ไม่ได้ คงล็อกที่ {} และฟาร์มต่อ",
@@ -828,6 +856,167 @@ impl Refill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "read-only MuMu 0 HUD sample, no taps or purchases"]
+    fn live_stock_device_zero() -> Result<()> {
+        record_stock_device_zero(false)
+    }
+
+    #[test]
+    #[ignore = "read-only MuMu 0 initial field checks with retries, no taps or purchases"]
+    fn live_stock_retries_device_zero() -> Result<()> {
+        record_stock_device_zero(true)
+    }
+
+    fn record_stock_device_zero(retry: bool) -> Result<()> {
+        use std::io::Write;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let runtime = crate::mumu::Runtime::discover()?;
+        let (devices, _) = runtime.open_matching(None, Some("0"))?;
+        let device = devices.iter().find(|d| d.info.index == 0).context("no MuMu 0")?;
+        let mut v = Templates::load(&root.join("templates"))?;
+        let size = device.connect()?;
+        if size == crate::viewport::HALF {
+            v.prepare_half_ui();
+        }
+        let s = Screen { device, runtime: &runtime, v: &v };
+        let dir = root.join("target").join(format!("stock-live-0-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        println!("{size:?} {}", dir.display());
+        let mut log = std::fs::File::create(dir.join("samples.csv"))?;
+        writeln!(log, "frame,ms,auto,hp_num,mp_num,hp,mp,hp_low,mp_low,retries")?;
+        let started = Instant::now();
+        let mut burst = [[None; 3]; 2];
+        let mut readable = [0; 2];
+        let mut both = 0;
+        for i in 0..100 {
+            // Match the live pre-purchase confirmation interval.
+            if i != 0 { wait(0.55); }
+            let mut sample = Sample::capture(&s)?;
+            let mut retries = 0;
+            if retry {
+                for index in 0..2 {
+                    retries += sample.retry_unreadable(&s, None, index)?;
+                }
+                if retries > 0 {
+                    burst = [[None; 3]; 2];
+                }
+            }
+            let ms = started.elapsed().as_millis();
+            for (index, n) in sample.counts.iter().enumerate() {
+                readable[index] += usize::from(n.is_some());
+                burst[index].rotate_left(1);
+                burst[index][2] = n.filter(|_| sample.auto_on);
+            }
+            both += usize::from(sample.counts.iter().all(Option::is_some));
+            let [hp_due,mp_due] = burst.map(|b| low(b).is_some());
+            let value = |n: Option<u32>| n.map(|v| v.to_string()).unwrap_or_default();
+            let [hp,mp] = sample.counts.map(value);
+            let [a,b] = sample.numbers.map(value);
+            writeln!(log, "{i},{ms},{},{a},{b},{hp},{mp},{hp_due},{mp_due},{retries}", sample.auto_on)?;
+            // Save only the two potion slots, at device resolution.
+            let region = if v.half_ui() { (482,539,294,386) } else { (964,1078,588,772) };
+            crop(&sample.raw, region).save_png(&dir.join(format!("{i:03}.png")))?;
+        }
+        println!("100 samples, HP/MP readable {readable:?}, both {both}");
+        Ok(())
+    }
+
+    #[test]
+    fn field_potion_counts_540() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        for (key, hp, mp) in [
+            ("hp_empty", 0, 1200), ("mp_empty", 7590, 0),
+            ("thousands", 1200, 1200), ("paid", 1000, 1200),
+            ("one", 101, 95), ("hundred", 104, 100), ("two", 104, 99),
+            ("threshold", 199, 200), ("low", 199, 198), ("ninety", 199, 190),
+            ("near_limit", 199, 202), ("shadow", 7495, 343), ("cooldown", 104, 103),
+            ("pale", 962, 283), ("dim_nine", 962, 292), ("dim_eight", 962, 281),
+            ("dim_stem", 956, 116),
+            ("dim_thousands", 950, 9981), ("rim_seven", 950, 9971),
+            ("dim_compact", 951, 10012),
+        ] {
+            let path = root.join(format!("tests/fixtures/stock_{key}_540.png"));
+            let raw = v.decode_image(&path)?;
+            assert_eq!((raw.width, raw.height), crate::viewport::HALF);
+            let counts = Sample::read(&v, raw).counts;
+            assert_eq!(counts, [Some(hp), Some(mp)], "{key}");
+            if hp == 0 || mp == 0 {
+                let due: Vec<_> = ITEMS.into_iter().zip(counts).filter_map(|(item, n)| {
+                    low([n; 3]).map(|_| (item, item.amount()))
+                }).collect();
+                let empty = if hp == 0 { Item::Hp } else { Item::Mp };
+                assert_eq!(due, vec![(empty, empty.amount())]);
+            }
+            for (item, count) in ITEMS.into_iter().zip(counts) {
+                let before = low([count; 3]);
+                assert_eq!(before.is_some(), count.is_some_and(|n| n < LIMIT));
+                if count == Some(0) {
+                    assert_eq!(before, Some(0));
+                    assert!(credited(0, item.amount(), item.amount(), item.amount()));
+                    assert!(!received(0, item.amount(), 0, 0));
+                }
+            }
+        }
+        let blank = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        assert_eq!(Sample::read(&v, blank).counts, [None, None]);
+        let alt = v.decode_image(&root.join("tests/fixtures/stock_mp_empty_alt_540.png"))?;
+        assert_eq!(Sample::read(&v, alt).counts, [None, Some(0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn full_size_stock_and_wrong_item() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        let path = |key: &str| root.join(format!("tests/fixtures/stock_{key}_1080.png"));
+        for (key, hp, mp) in [("small", 135, 961), ("compact", 2075, 29686), ("shaded", 5677, 6213)] {
+            let sample = Sample::read(&v, v.decode_image(&path(key))?);
+            assert_eq!(sample.counts, [Some(hp), Some(mp)], "{key}");
+        }
+        // These two HUD crops were saved after the old 2x expansion.
+        v.prepare_half_ui();
+        let large = Sample::read(&v, v.decode_image(&path("large"))?);
+        assert_eq!(large.counts, [Some(21107), Some(21313)]);
+        let other = Sample::read(&v, v.decode_image(&path("wrong_item"))?);
+        assert_eq!(other.numbers, [Some(17314), Some(21473)]);
+        assert_eq!(other.counts, [Some(17314), None]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_obscured_digits_are_not_zero_or_a_small_balance() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let load = |key: &str| v.decode_image(&root.join(format!("tests/fixtures/stock_{key}_540.png")));
+        let mut missing = load("mp_empty")?;
+        for y in 490..500 {
+            missing.bgr[(y*960+341)*3..(y*960+385)*3].fill(0);
+        }
+        assert_eq!(Sample::read(&v, missing).counts[1], None);
+        // Remove the comma and darken the thousands column. Do not read
+        // the two remaining central digits in 1,200 as a standalone 20.
+        let mut clipped = load("thousands")?;
+        for y in 490..500 {
+            clipped.bgr[(y*960+353)*3..(y*960+357)*3].fill(0);
+            for p in &mut clipped.bgr[(y*960+341)*3..(y*960+353)*3] {
+                *p /= 2;
+            }
+        }
+        assert_eq!(Sample::read(&v, clipped).counts[1], None);
+        // The middle digit of 200 is still a clear zero.
+        let mut partial = load("threshold")?;
+        for y in 490..500 {
+            partial.bgr[(y*960+349)*3..(y*960+359)*3].fill(0);
+        }
+        assert_eq!(Sample::read(&v, partial).counts[1], None);
+        Ok(())
+    }
+
     #[test]
     fn recover_old_refills_independently() {
         for item in ITEMS {
@@ -931,5 +1120,46 @@ mod tests {
             frame.bgr[(y * 1920 + 566) * 3..(y * 1920 + 1330) * 3].fill(218);
         }
         assert!(quantity_clear(&frame));
+    }
+
+    #[test]
+    fn announcement_over_shop_tabs_requires_one_selected_underline() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        let tabs = v.decode_image(&root.join("tests/fixtures/shop_mp_announcement.png"))?;
+        assert_eq!((tabs.width, tabs.height), (434, 99));
+        let mut frame = Frame {
+            width: 1920,
+            height: 1080,
+            bgr: vec![0; 1920 * 1080 * 3],
+        };
+        for (y, row) in tabs.bgr.chunks_exact(434 * 3).enumerate() {
+            let i = ((120 + y) * 1920 + 258) * 3;
+            frame.bgr[i..i + row.len()].copy_from_slice(row);
+        }
+        for half in [false, true] {
+            if half {
+                v.prepare_half_ui();
+            }
+            assert!(!v.contains(&frame, "supply/mp_tab", (120, 217, 258, 692), 0.93));
+            assert!(selected_tab(&v, &frame, Item::Mp));
+            assert!(!selected_tab(&v, &frame, Item::Hp));
+        }
+        for (hp, mp, expected) in [
+            (false, false, [false, false]),
+            (true, true, [false, false]),
+            (true, false, [true, false]),
+        ] {
+            for (cx, active) in [(360, hp), (585, mp)] {
+                for y in 216..219 {
+                    let start = (y * 1920 + cx - 90) * 3;
+                    for p in frame.bgr[start..start + 180 * 3].chunks_exact_mut(3) {
+                        p.copy_from_slice(if active { &[99, 99, 235] } else { &[254; 3] });
+                    }
+                }
+            }
+            assert_eq!(ITEMS.map(|item| selected_tab(&v, &frame, item)), expected);
+        }
+        Ok(())
     }
 }

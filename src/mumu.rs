@@ -626,6 +626,16 @@ impl Device {
 
     // Consume one renderer buffer while the session lock keeps the frame stable.
     pub fn capture_with<T>(&self, v: &Templates, read: impl FnOnce(u32, u32, &[u8]) -> Result<T>) -> Result<T> {
+        self.with_native_pixels(|w, h, pixels| viewport::with_pixels(v, w, h, pixels, read))
+    }
+
+    // Supply labels are only ten pixels tall on a 540p device. Preserve them
+    // before resampling the HUD for the standard 1080p template coordinates.
+    pub fn capture_native(&self) -> Result<Frame> {
+        self.with_native_pixels(Frame::from_renderer)
+    }
+
+    fn with_native_pixels<T>(&self, read: impl FnOnce(u32, u32, &[u8]) -> Result<T>) -> Result<T> {
         let mut session = self.locked()?;
         for retry in 0..2 {
             self.connect_locked(&mut session)?;
@@ -633,7 +643,7 @@ impl Device {
             match result {
                 Ok((w, h)) => {
                     let bytes = w as usize * h as usize * 4;
-                    return viewport::with_pixels(v, w, h, &session.rgba[..bytes], read);
+                    return read(w, h, &session.rgba[..bytes]);
                 }
                 Err(_) if retry == 0 => {
                     self.close_locked(&mut session);

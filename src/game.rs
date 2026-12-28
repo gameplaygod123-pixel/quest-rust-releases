@@ -334,6 +334,7 @@ pub fn farm_auto(v: &Templates, f: &Frame) -> Option<AutoState> {
     // The idle field font uses different antialiasing. Locate the letters
     // without including the translucent background or the green indicator.
     let field_label = v.find(f, "launch/farm_field_label", (674, 703, 1627, 1690), 0.91, true)
+        .or_else(|| v.find(f, "launch/farm_dark_label", (674, 703, 1627, 1690), 0.91, true))
         .or_else(|| {
             // Bright scenery lowers correlation. Verify both glyphs and gaps
             // at the two native text baselines before considering a field tap.
@@ -347,6 +348,11 @@ pub fn farm_auto(v: &Templates, f: &Frame) -> Option<AutoState> {
     if let Some(center) = field_label {
         if disabled_auto(f, center) {
             return None;
+        }
+        // A bright map can hide the shadow used by the arc detector.
+        // A complete green ring can only suppress a tap, never trigger one.
+        if v.half_ui() && green >= 300 && quadrants.iter().all(|&n| n >= 40) {
+            return Some(AutoState::On(center));
         }
         match field_disk_state(auto_arcs(f, center)) {
             Some(true) => return Some(AutoState::On(center)),

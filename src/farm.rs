@@ -347,7 +347,6 @@ pub fn run(
                     s.say(if attempts == 0 {
                         "ฟาร์มแมพ -> AUTO เปิดอยู่แล้ว ข้ามการกด"
                     } else {
-                        s.say(format!("ฟาร์มแมพ -> ภาพยืนยัน OFF สองครั้ง เปิด AUTO ({attempts}/3)"));
                         "ฟาร์มแมพ -> ยืนยันเปิด AUTO แล้ว"
                     });
                     reported_on = true;
@@ -357,7 +356,7 @@ pub fn run(
                     return Ok(1);
                 }
                 // Restock before spending time away from the combat HUD.
-                if refill.monitor(root, s, &frame, stop_file)? {
+                if refill.monitor(root, s, stop_file)? {
                     reset_auto(s, &mut reader);
                     exchange.due(Instant::now(), false);
                     reported_on = false;
@@ -395,7 +394,7 @@ pub fn run(
                     if reader.is_some() {
                         s.say("ฟาร์มแมพ -> RAM ยืนยัน OFF สองครั้ง กดเปิด AUTO ครั้งเดียว");
                     } else {
-
+                        s.say(format!("ฟาร์มแมพ -> ภาพยืนยัน OFF สองครั้ง เปิด AUTO ({attempts}/3)"));
                     }
                     s.tap(point)?;
                     if reader.is_some() {

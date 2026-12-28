@@ -157,10 +157,13 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     // Do not scale individual PNG templates or arbitrary crops.
     let reduced_templates = std::cell::OnceCell::new();
     let read_shot = |path: &Path| -> Result<(frame::Frame, &Templates)> {
-        let mut f = read_png(path)?;
-        if (f.width, f.height) == viewport::HALF {
-            f.bgr = viewport::expand(&v, &f.bgr, 3);
-            (f.width, f.height) = viewport::FULL;
+        let supply = action == "supply-inspect";
+        let mut f = if supply { v.decode_image(path)? } else { read_png(path)? };
+        if (f.width, f.height) == viewport::HALF || (supply && flag(args, "--half-ui")) {
+            if !supply {
+                f.bgr = viewport::expand(&v, &f.bgr, 3);
+                (f.width, f.height) = viewport::FULL;
+            }
             if reduced_templates.get().is_none() {
                 let mut half = Templates::load(&root.join("templates"))?;
                 half.prepare_half_ui();
@@ -195,7 +198,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         return Ok(());
     }
     if action=="supply-inspect" {
-        for path in args {
+        for path in args.iter().filter(|arg| arg.as_str() != "--half-ui") {
             let (f, v) = read_shot(Path::new(path))?;
             println!("{path}: {}",supply::inspect(&v,&f));
         }
@@ -320,8 +323,6 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         println!("Templates: {}", v.names("").len());
         let mut required = vec![];
         for d in 0..10 {
-            required.push(format!("supply/alt{d}"));
-            required.push(format!("supply/n{d}"));
             required.push(format!("digits/{d}"));
             ensure!(
                 v.names(&format!("money_digits/{d}")).len() > 0,
@@ -418,7 +419,8 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
             "supply/close", "supply/hp_tab","supply/mp_tab", "supply/hp_item","supply/mp_item",
             "supply/hp_title","supply/mp_title","supply/hp_effect","supply/mp_effect",
             "supply/hp_count","supply/mp_count",
-            "supply/hp_field","supply/mp_field","supply/compact7",
+            "supply/hp_field","supply/mp_field",
+            "half/supply/mp_bottle","half/supply/mp_shaded","half/supply/mp_dark",
             "supply/input_1","supply/input_10","supply/input_100","supply/input_1000","supply/input_10000",
             "supply/key_start","supply/key","supply/pad","supply/empty","supply/cancel","supply/purchase",
             "launch/farm_auto_off",
@@ -573,6 +575,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
                 println!("{report}");
                 Ok(1)
             }
+            "supply-read" => supply::read_only(&s),
             "shot" => shot(root, &s, args),
             "detect" => {
                 let cfg = cfg.as_ref().unwrap();

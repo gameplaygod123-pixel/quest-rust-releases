@@ -54,9 +54,9 @@ impl Timer {
     }
 }
 
-const ICON: Region = (456, 575, 1660, 1799);
+const ICON: Region = (338, 575, 1660, 1799);
 const MENU: Region = (0, 84, 1824, 1918);
-const GENERAL_SHOP: Region = (333, 470, 1428, 1572);
+pub(super) const GENERAL_SHOP: Region = (218, 470, 1428, 1572);
 const EXIT: Region = (0, 112, 1777, 1918);
 const SELECT: Region = (528, 637, 764, 1062);
 const SUBMIT: Region = (915, 1045, 340, 727);
@@ -165,10 +165,10 @@ fn open_shop(s: &Screen, stop: Option<&Path>) -> Result<Frame> {
     let f = see(s, stop, "ยืนยัน AUTO ในสนาม", |f| {
         matches!(farm_auto(s.v, f), Some(AutoState::On(_)))
     })?;
-    if !s.seen(&f, "exchange/icon", ICON, 0.92) {
+    if menu_exit(s.v, &f).is_none() {
         tap(s, &f, "supply/menu", MENU, stop)?;
     }
-    let menu = see(s, stop, "เปิดเมนู", |f| s.seen(f, "exchange/icon", ICON, 0.92))?;
+    let menu = see(s, stop, "เปิดเมนู", |f| menu_exit(s.v, f).is_some())?;
     tap(s, &menu, "exchange/icon", ICON, stop)?;
     see(s, stop, "รอปุ่มเลือกอัตโนมัติ", |f| {
         shop_exit(s.v, f).is_some() && s.seen(f, "exchange/select", SELECT, 0.94)

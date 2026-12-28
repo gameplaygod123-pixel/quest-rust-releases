@@ -211,7 +211,7 @@ mod tests {
 
     fn live_flow(test: fn(&crate::game::Screen) -> Result<()>) -> Result<()> {
         let runtime = crate::mumu::Runtime::discover()?;
-        let (devices, _) = runtime.open_all(None)?;
+        let (devices, _) = runtime.open_matching(None, Some("0"))?;
         let device = devices.iter().find(|d| d.info.index == 0).ok_or_else(|| anyhow::anyhow!("no device 0"))?;
         let mut v = Templates::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("templates"))?;
         if device.connect()? == HALF {
@@ -256,6 +256,33 @@ mod tests {
             locate("template_1", (0, 90, 1650, 1920), 0.90, false)?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn farm_field_controls() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let read = |key: &str| -> Result<Frame> {
+            let raw = v.decode_image(&root.join(format!("tests/fixtures/farm_{key}_540.png")))?;
+            assert_eq!((raw.width, raw.height), HALF);
+            Ok(Frame {
+                width: FULL.0,
+                height: FULL.1,
+                bgr: expand(&v, &raw.bgr, 3),
+            })
+        };
+        use crate::game::{farm_auto, AutoState};
+        for key in ["off", "dark"] {
+            let state = farm_auto(&v, &read(key)?);
+            assert!(matches!(state, Some(AutoState::Off((1657..=1660, 687..=691)))), "{key}: {state:?}");
+        }
+        assert!(matches!(farm_auto(&v, &read("on")?), Some(AutoState::On(_))));
+        let menu = read("menu")?;
+        let info = crate::exchange::inspect(&v, &menu);
+        assert!(matches!(info["icon"][1].as_i64(), Some(475..=540)), "{info}");
+        assert!(farm_auto(&v, &menu).is_none());
+        Ok(())
     }
 
     #[test]
