@@ -106,12 +106,12 @@ pub(super) fn marker(v: &Templates, f: &Frame) -> Option<f64> {
     // X does not need a floor anchor. Prefer the stem when the compact
     // minimap clips it, or the outline merges with terrain.
     let large = expanded(v, f);
-    if let Some((x, _)) = yellow_stem(f, large) {
+    if let Some((x, _)) = yellow_stem(f, large, v.half_ui()) {
         return Some(f64::from(x));
     }
     // A transient banner can hide the toggle without hiding the pin below it.
     if !large && on_gold_map(v, f) && v.find(f, "gold/map_plus", MAP_TOGGLE, 0.90, true).is_none() {
-        if let Some((x, _)) = yellow_stem(f, true) {
+        if let Some((x, _)) = yellow_stem(f, true, v.half_ui()) {
             return Some(f64::from(x));
         }
     }
@@ -156,6 +156,15 @@ pub(super) fn cleared(f: &Frame) -> bool {
 
 pub(super) fn detect(v: &Templates, f: &Frame, prev: Option<Point>) -> Result<Observation> {
     ensure!(landscape(f), "ต้องใช้ภาพ 1920×1080 หรือ 960×540");
+    // Both modes receive the same reconstructed frame on small screens.
+    // Keep the original movement strategy but use the calibrated labels.
+    if v.half_ui() {
+        let mut obs = observe(v, f, prev)?;
+        obs.mobs.retain(|&p| !legacy_hud(p));
+        obs.marker = None;
+        obs.cleared = cleared(f);
+        return Ok(obs);
+    }
     let mut lv = marks(v, f)?;
     lv.retain(|&(x, y)| mob_plate(f, (x + 50, y + 22)));
     let mobs: Vec<Point> = lv

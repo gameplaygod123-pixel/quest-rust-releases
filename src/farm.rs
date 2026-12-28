@@ -67,11 +67,26 @@ fn visit_due(s: &Screen, exchange: &mut crate::exchange::Timer, stop_file: Optio
     false
 }
 
-fn field_auto(s: &Screen, frame: &Frame, reader: &mut Option<crate::auto_ram::Reader>, stop_file: Option<&Path>) -> Result<Option<AutoState>> {
-    let Some(reader) = reader else {
+fn reset_auto(s: &Screen, reader: &mut Option<crate::auto_ram::Reader>) {
+    if let Some(r) = reader {
+        if let Err(e) = r.reset() {
+            s.say(format!("ฟาร์มแมพ -> รีเซ็ต RAM ไม่สำเร็จ ใช้ภาพตรวจ AUTO ({e})"));
+            *reader = None;
+        }
+    }
+}
+
+fn auto_conflict(state: AutoState, image: Option<AutoState>) -> bool {
+    matches!((state, image),
+        (AutoState::On(_), Some(AutoState::Off(_))) |
+        (AutoState::Off(_), Some(AutoState::On(_))))
+}
+
+fn field_auto(s: &Screen, frame: &Frame, source: &mut Option<crate::auto_ram::Reader>, stop_file: Option<&Path>) -> Result<Option<AutoState>> {
+    let Some(reader) = source else {
         return Ok(farm_auto(s.v, frame));
     };
-    // RAM can retain a flag while a dialog is covering the field.
+    // A dialog can obscure the field while the RAM flag stays set.
     // Check the field HUD only, never the AUTO pixels.
     if !landscape(frame)
         || !s.seen(frame, "launch/ingame_menu", (0,120,1700,1920), 0.88)
@@ -84,7 +99,22 @@ fn field_auto(s: &Screen, frame: &Frame, reader: &mut Option<crate::auto_ram::Re
         && !s.seen(frame, "launch/ingame_autoicon", (630,730,1420,1540), 0.85) {
         return Ok(None);
     }
-    reader.read(stop_file)
+    let started = Instant::now();
+    let result = reader.read(stop_file);
+    if stopped(stop_file) {
+        return Ok(None);
+    }
+    if let Ok(Some(state)) = result {
+        if started.elapsed() <= crate::auto_ram::HUD_MAX_AGE
+            && !auto_conflict(state, farm_auto(s.v, frame))
+        {
+            return Ok(Some(state));
+        }
+    }
+    // Discard the old frame and any late reply. Start a new pair of observations.
+    *source = None;
+    s.say("ฟาร์มแมพ -> RAM ไม่ชัดเจนหรือไม่ตรงกับภาพ เปลี่ยนไปตรวจ AUTO จากภาพใหม่");
+    Ok(None)
 }
 
 pub fn run(
@@ -108,7 +138,13 @@ pub fn run(
     ))?;
     let mut reader = if ram_auto {
         s.say("ฟาร์มแมพ -> ตรวจ AUTO จาก RAM รอบแรกพร้อมกันได้สูงสุด 2 จอ");
-        Some(crate::auto_ram::Reader::start(root, s.device.info.index)?)
+        match crate::auto_ram::Reader::start(root, s.device.info.index) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                s.say(format!("ฟาร์มแมพ -> เปิดตัวอ่าน RAM ไม่ได้ ใช้ภาพตรวจ AUTO ({e})"));
+                None
+            }
+        }
     } else {
         None
     };
@@ -293,7 +329,7 @@ pub fn run(
                 if last_unknown_warning
                     .is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(60))
                 {
-                    s.say("ฟาร์มแมพ -> ยังยืนยัน AUTO ไม่ได้ รอตรวจซ้ำ หากอยู่ในสนามและ AUTO ปิดอยู่ ให้เปิดเองครั้งแรก");
+                    s.say("ฟาร์มแมพ -> ยังยืนยัน AUTO ไม่ได้ รอตรวจภาพสนามซ้ำ");
                     last_unknown_warning = Some(Instant::now());
                 }
                 wait(2.0);
@@ -311,6 +347,7 @@ pub fn run(
                     s.say(if attempts == 0 {
                         "ฟาร์มแมพ -> AUTO เปิดอยู่แล้ว ข้ามการกด"
                     } else {
+                        s.say(format!("ฟาร์มแมพ -> ภาพยืนยัน OFF สองครั้ง เปิด AUTO ({attempts}/3)"));
                         "ฟาร์มแมพ -> ยืนยันเปิด AUTO แล้ว"
                     });
                     reported_on = true;
@@ -321,14 +358,14 @@ pub fn run(
                 }
                 // Restock before spending time away from the combat HUD.
                 if refill.monitor(root, s, &frame, stop_file)? {
-                    if let Some(r) = &mut reader { r.reset()?; }
+                    reset_auto(s, &mut reader);
                     exchange.due(Instant::now(), false);
                     reported_on = false;
                     unknown_since = Instant::now();
                     continue;
                 }
                 if visit_due(s, &mut exchange, stop_file) {
-                    if let Some(r) = &mut reader { r.reset()?; }
+                    reset_auto(s, &mut reader);
                     reported_on = false;
                     unknown_since = Instant::now();
                     continue;
@@ -338,7 +375,9 @@ pub fn run(
                 exchange.due(Instant::now(), false);
                 reported_on = false;
                 if reader.is_some() && attempts > 0 {
-                    bail!("ฟาร์มแมพ -> กด AUTO ไปแล้ว แต่ยังอ่านได้ OFF หยุดเพื่อป้องกันการกดซ้ำ");
+                    reader = None;
+                    s.say("ฟาร์มแมพ -> หลังเปิด AUTO ยังอ่าน RAM ได้ OFF ตรวจซ้ำจากภาพ");
+                    continue;
                 }
                 if !stopped(stop_file) {
                     // Never toggle a running AUTO on the strength of one combat frame.
@@ -356,12 +395,12 @@ pub fn run(
                     if reader.is_some() {
                         s.say("ฟาร์มแมพ -> RAM ยืนยัน OFF สองครั้ง กดเปิด AUTO ครั้งเดียว");
                     } else {
-                        s.say(format!("ฟาร์มแมพ -> เปิด AUTO ({attempts}/3)"));
+
                     }
                     s.tap(point)?;
-                    if let Some(r) = &mut reader {
+                    if reader.is_some() {
                         wait(0.65);
-                        r.reset()?;
+                        reset_auto(s, &mut reader);
                     } else {
                         wait(1.2);
                     }
@@ -377,6 +416,15 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conflicting_auto_readings_require_fresh_images() {
+        let on = AutoState::On((1658, 689));
+        let off = AutoState::Off((1658, 688));
+        assert!(auto_conflict(on, Some(off)));
+        assert!(auto_conflict(off, Some(on)));
+        assert!(!auto_conflict(on, Some(on)));
+        assert!(!auto_conflict(off, None));
+    }
     fn native_buffer(f: &Frame) -> Vec<u8> {
         let mut raw = Vec::with_capacity(1920 * 1080 * 4);
         for row in f.bgr.chunks_exact(1920 * 3).rev() {

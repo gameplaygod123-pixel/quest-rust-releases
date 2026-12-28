@@ -249,12 +249,14 @@ impl Scores {
 
 pub struct Templates {
     images: HashMap<String, Frame>,
+    half_ui: bool,
     matcher: OpenCv,
 }
 impl Templates {
     pub fn load_backend(root: &Path) -> Result<Self> {
         Ok(Self {
             images: HashMap::new(),
+            half_ui: false,
             matcher: OpenCv::load(&root.join("runtime"))?,
         })
     }
@@ -322,11 +324,19 @@ impl Templates {
             Ok(())
         }
         walk(dir, dir, &mut images)?;
-        Ok(Self { images, matcher })
+        Ok(Self { images, matcher, half_ui: false })
     }
     // Half-size UI text loses fine strokes. Match the corresponding
     // reconstructed template without lowering the free-counter threshold.
+    pub fn half_ui(&self) -> bool {
+        self.half_ui
+    }
+
     pub fn prepare_half_ui(&mut self) {
+        if self.half_ui {
+            return;
+        }
+        self.half_ui = true;
         // Prefer native 960x540 references for small labels and quantity checks.
         let overrides: Vec<_> = self.images.keys()
             .filter(|key| key.starts_with("half/"))
@@ -338,7 +348,7 @@ impl Templates {
             "exchange/title",
             "exchange/icon", "exchange/mark", "exchange/check", "exchange/exit",
             "supply/hp_tab", "supply/mp_tab", "supply/key_start", "supply/key",
-            "gold/inside_exit", "gold/field_auto", "supply/mp",
+            "gold/inside_exit", "supply/mp",
         ] {
             if let Some(mut t) = self.images.remove(name) {
                 let (w, h) = (t.width as i32, t.height as i32);

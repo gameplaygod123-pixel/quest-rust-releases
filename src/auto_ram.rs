@@ -84,16 +84,15 @@ impl Reader {
         input.write_all(b"READ\r\n")
             .context("ตัวอ่าน AUTO หยุดทำงาน ตรวจสอบว่า PowerShell 7 เปิดได้บน Windows เครื่องนี้")?;
         input.flush()?;
-        // A full scan can queue behind other emulator processes. Consume the
-        // reply before requesting another read, even if the HUD is now stale.
+        // The caller drops this reader on timeout so late replies cannot be reused.
         let line = loop {
             if crate::game::stopped(stop_file) {
                 return Ok(None);
             }
             match self.answers.recv_timeout(Duration::from_millis(250)) {
                 Ok(line) => break line,
-                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < Duration::from_secs(150) => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => bail!("ตัวอ่าน AUTO ไม่ตอบกลับภายใน 150 วินาที"),
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < HUD_MAX_AGE => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => bail!("อ่าน RAM ไม่ทันภาพสนาม"),
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("ตัวอ่าน AUTO ปิดตัวก่อนส่งผล ตรวจสอบ PowerShell และหมายเลขจอ MuMu"),
             }
         };

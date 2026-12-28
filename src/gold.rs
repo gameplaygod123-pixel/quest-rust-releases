@@ -250,7 +250,7 @@ fn expand_map(s: &Screen, stop: Option<&Path>) -> Result<()> {
         recovery.retry(Path::new("."), s, &frame, stop)?;
     }
 }
-fn yellow_stem(frame: &Frame, large: bool) -> Option<Point> {
+fn yellow_stem(frame: &Frame, large: bool, half_ui: bool) -> Option<Point> {
     let region = if large { MAP_EXPANDED } else { MINIMAP };
     // Match the solid yellow stem. Floor edges can touch the outline and merge
     // it with the scenery when connected components are used on the whole map.
@@ -261,7 +261,7 @@ fn yellow_stem(frame: &Frame, large: bool) -> Option<Point> {
         p[0] < 85 && p[1] >= 182 && p[2] >= 210 && p[2].abs_diff(p[1]) < 36
     };
     let mut best = None;
-    let mut best_count = 32;
+    let mut best_count = if half_ui { 27 } else { 32 };
     for y in region.0 + 5..region.1 - 6 {
         for x in region.2 + 3..region.3 - 3 {
             if !yellow(x as usize, y as usize) {
@@ -274,6 +274,13 @@ fn yellow_stem(frame: &Frame, large: bool) -> Option<Point> {
                 }
             }
             if count > best_count {
+                // Downsampling can reduce the stem to three solid columns.
+                // A short patch of yellow scenery cannot substitute for a stem.
+                if count <= 32 && !(y-5..=y+5).all(|r| {
+                    (x-2..=x+2).filter(|&c| yellow(c as usize, r as usize)).count() >= 2
+                }) {
+                    continue;
+                }
                 let normalized = y - region.0 - 3 - if large { 60 } else { 0 };
                 if (-18..=85).contains(&normalized) {
                     best_count = count;
@@ -286,7 +293,7 @@ fn yellow_stem(frame: &Frame, large: bool) -> Option<Point> {
 }
 fn map_pin(v: &Templates, frame: &Frame) -> Option<Point> {
     let large = expanded(v, frame);
-    let best = yellow_stem(frame, large);
+    let best = yellow_stem(frame, large, v.half_ui());
     if large {
         let (x, y) = best?;
         if let Some((_, ledge)) = v
@@ -450,7 +457,69 @@ fn paired_name(frame: &Frame, title: &[u8], x: i32, top: i32, bottom: i32) -> bo
     })
 }
 
+// At 960x540 a bright ledge or the stone statue can resemble a one-line
+// nameplate. Verify two aligned rows instead. The title can be green or
+// blue, and the white name beneath it must have its own dark backing.
+fn small_plate(v: &Templates, f: &Frame, previous: Option<Point>) -> Option<Point> {
+    let w = f.width as usize;
+    let neutral: Vec<u8> = f.bgr.chunks_exact(3).map(|p| {
+        let low = p[0].min(p[1]).min(p[2]);
+        let high = p[0].max(p[1]).max(p[2]);
+        if low >= 135 && high - low < 44 { 255 } else { 0 }
+    }).collect();
+    let mut labels = Vec::new();
+    for b in label_blobs(v, &neutral, w) {
+        let x = b.x + b.w / 2;
+        let y = b.y + b.h;
+        if !(35..=260).contains(&b.w) || !(9..=24).contains(&b.h)
+            || b.area < 120. || b.y < 182 || y >= 960
+            || x < 105 || x >= 1815 || in_hud((x, y)) {
+            continue;
+        }
+        let half = (b.w / 2).clamp(18, 42);
+        let mut ink_rows = 0;
+        for row in b.y..y {
+            let start = row as usize * w + (x - half) as usize;
+            if neutral[start..start + (half * 2) as usize].iter().filter(|&&n| n != 0).count() >= 9 {
+                ink_rows += 1;
+            }
+        }
+        if ink_rows < 8 || dark_ratio(f, (b.y - 5, b.y, x - half, x + half)) < 0.48 {
+            continue;
+        }
+        let mut letters = 0;
+        let mut backed = 0;
+        for row in b.y - 34..b.y - 2 {
+            let mut strokes = [0, 0];
+            let mut dark = 0;
+            for dx in -61..61 {
+                let i = (row as usize * w + (x + dx) as usize) * 3;
+                let (blue, green, red) = (f.bgr[i] as i16, f.bgr[i+1] as i16, f.bgr[i+2] as i16);
+                if green >= 60 && green - red >= 12
+                    && (green - blue >= 22 || blue - green >= 53) {
+                    strokes[usize::from(dx >= 0)] += 1;
+                }
+                dark += i32::from(blue.max(green).max(red) < 132);
+            }
+            letters += i32::from(strokes[0] >= 5 && strokes[1] >= 5);
+            backed += i32::from(dark >= 62);
+        }
+        if letters >= 7 && backed >= 11 {
+            labels.push((x,y));
+        }
+    }
+    labels.into_iter().min_by_key(|&(x,y)| {
+        let (px,py) = previous.unwrap_or((960,650));
+        (x-px).abs() + (y-py).abs()
+    })
+}
+
 fn player(v: &Templates, frame: &Frame, marks: &[Point], previous: Option<Point>) -> Option<Point> {
+    if v.half_ui() {
+        if let Some(p) = small_plate(v, frame, previous) {
+            return Some(p);
+        }
+    }
     let (width, height) = (frame.width as usize, frame.height as usize);
     let quest_tracker = v
         .find(
@@ -613,7 +682,7 @@ fn player(v: &Templates, frame: &Frame, marks: &[Point], previous: Option<Point>
         let plate_score = (top + bottom) / 2.0;
         let score =
             gray_ratio * 0.5 + plate_score * 0.4 + uniformity * 0.55 + title_bonus.min(0.12) * 3.0;
-        if supported || score >= 1.05 {
+        if supported || (!v.half_ui() && score >= 1.05) {
             candidates.push((
                 center,
                 score + if supported { 0.65 } else { 0.0 } + tracking_bonus(center, previous),
@@ -635,17 +704,12 @@ fn player(v: &Templates, frame: &Frame, marks: &[Point], previous: Option<Point>
 }
 
 fn gold_field(v: &Templates, frame: &Frame) -> bool {
-    // The AUTO label can turn grey during combat. The dungeon exit icon
-    // remains visible and the caller also verifies the gold map name and HP.
-    if v.find(frame, "gold/inside_exit", (0, 82, 1660, 1785), 0.9, false)
-        .is_some()
-    {
+    // During the entry countdown, the exit icon is hidden. The jump
+    // control stays visible even with the disabled AUTO label in combat.
+    if v.find(frame, "gold/inside_exit", (0, 82, 1660, 1785), 0.90, false).is_some() {
         return true;
     }
-    // In the dungeon the standard menu is hidden. The monochrome AUTO label
-    // is still visible, with the blue MP bar in the upper-left HUD.
-    v.find(frame, "gold/field_auto", (650, 725, 1600, 1700), 0.85, true)
-        .is_some()
+    v.find(frame, "gold/field_jump", (947, 1066, 1780, 1916), 0.90, true).is_some()
         && (hp_ratio(v, frame) >= 0.025
             || color_ratio(v, frame, (40, 60, 80, 300), |p| {
                 in_range(p, [95, 100, 110], [135, 255, 255])
@@ -1098,7 +1162,7 @@ pub fn inspect(v: &Templates, frame: &Frame, tracker: &mut Tracker) -> Result<se
 
     Ok(
         serde_json::json!({"expanded":expanded(v,frame),"plus":v.find(frame,"gold/map_plus",MAP_TOGGLE,0.90,true),"mobs": obs.mobs, "player": obs.player, "pin":obs.marker,"raw":raw,"map_x": obs.marker.map(|p|p.0), "cleared": obs.cleared,
-            "gold_hud": gold_field(v, frame), "hp_ratio": hp_ratio(v, frame)}),
+            "on_gold_map": on_gold_map(v, frame), "gold_hud": gold_field(v, frame), "hp_ratio": hp_ratio(v, frame)}),
     )
 }
 
@@ -1132,7 +1196,7 @@ fn save_look(root: &Path, s: &Screen, mut frame: Frame, obs: &Observation) -> Re
         obs.mobs.len(),
         obs.player,
         obs.marker.map(|p| f64::from(p.0)),
-        s.in_field(&frame) || gold_field(s.v, &frame),
+        gold_field(s.v, &frame),
         hp_ratio(s.v, &frame) * 100.,
         path.display()
     ));
@@ -1573,7 +1637,7 @@ pub fn run(
         }
         // If the HUD disappears or the HP bar empties, keep inputs released.
         let gold = on_gold_map(s.v, &frame);
-        let hud = s.in_field(&frame) || gold_field(s.v, &frame);
+        let hud = gold_field(s.v, &frame);
         let field = gold && hud;
         let hp = hp_ratio(s.v, &frame);
         if !field || hp < 0.025 {
@@ -1876,6 +1940,72 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_dungeon_tracks_the_plate_and_narrow_pin() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let read = |kind: &str| -> Result<Frame> {
+            let native = v.decode_image(&root.join(format!("tests/fixtures/gold_{kind}_540.png")))?;
+            assert_eq!((native.width, native.height), crate::viewport::HALF);
+            Ok(Frame {
+                width: 1920,
+                height: 1080,
+                bgr: crate::viewport::expand(&v, &native.bgr, 3),
+            })
+        };
+        for (kind, band, x, y) in [("bottom", 0, 167, 782), ("ledge", 3, 111, 580)] {
+            let f = read(kind)?;
+            assert!(on_gold_map(&v, &f) && expanded(&v, &f), "{kind}");
+            let obs = observe(&v, &f, None)?;
+            let pin = obs.marker.context("no minimap pin")?;
+            assert!((pin.0 - x).abs() <= 3, "{kind}: {pin:?}");
+            assert_eq!(floor_band(pin.1), band);
+            let (px, py) = obs.player.context("missing player")?;
+            assert!((px - 770).abs() < 8 && (py - y).abs() < 8, "{kind}");
+            assert!(!obs.mobs.is_empty());
+            assert_eq!(original::detect(&v, &f, None)?.player, obs.player);
+            if kind == "ledge" {
+                // The thin pin is valid on a half-size image only.
+                let mut no_pin = f.clone();
+                for row in 244..278 {
+                    no_pin.bgr[(row * 1920 + 1654)*3..(row * 1920 + 1679)*3].fill(0);
+                }
+                assert!(map_pin(&v, &no_pin).is_none());
+                // Recreate the dim phase of the animation: 3 columns wide,
+                // with one antialiased corner below the yellow threshold.
+                for row in 260..271 {
+                    for col in 1666..1669 {
+                        let i = (row * 1920 + col) * 3;
+                        if (row, col) != (260, 1666) {
+                            no_pin.bgr[i..i + 3].copy_from_slice(&[20, 215, 236]);
+                        }
+                    }
+                }
+                assert_eq!(yellow_stem(&no_pin, true, false), None);
+                assert!(yellow_stem(&no_pin, true, true)
+                    .is_some_and(|p| (p.0 - pin.0).abs() <= 2));
+            }
+        }
+        let mut spawn = read("spawn")?;
+        assert!(on_gold_map(&v, &spawn));
+        assert!(hp_ratio(&v, &spawn) > 0.55);
+        assert!(!v.contains(&spawn, "gold/inside_exit", (0, 82, 1660, 1785), 0.90));
+        assert!(gold_field(&v, &spawn));
+        for y in 630..733 {
+            spawn.bgr[(y * 1920 + 1600)*3..(y * 1920 + 1700)*3].fill(0);
+        }
+        assert!(gold_field(&v, &spawn), "the disabled AUTO icon is optional");
+        for y in 947..1066 {
+            spawn.bgr[(y * 1920 + 1780)*3..(y * 1920 + 1916)*3].fill(0);
+        }
+        assert!(!gold_field(&v, &spawn), "the title and HP alone cannot authorize input");
+        let outside = read("city")?;
+        assert!(!on_gold_map(&v, &outside));
+        assert!(map_pin(&v, &outside).is_none());
+        Ok(())
+    }
+
     #[test]
     fn closing_matches_reference_at_edges_and_gaps() {
         let (w, h) = (97usize, 13usize);

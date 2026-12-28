@@ -372,6 +372,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
             "gold/confirm_title",
             "gold/confirm_button",
             "gold/inside_exit",
+            "gold/field_jump",
             "launch/press_start",
             "daily/menu_activity",
             "daily/activity_header",

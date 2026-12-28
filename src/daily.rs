@@ -108,7 +108,7 @@ fn page(v: &Templates, f: &Frame) -> Page {
         v.find(f, &format!("daily/{name}"), region, 0.88, true)
             .map(|_| page)
     })
-    .unwrap_or(Page::Standard)
+    .unwrap_or_else(|| if wheel_visible(v, f) { Page::Wheel } else { Page::Standard })
 }
 
 fn button_color(v: &Templates, f: &Frame, (x, y): Point, purple: bool) -> bool {
@@ -239,9 +239,16 @@ fn wheel_tab(v: &Templates, f: &Frame) -> Option<Point> {
     v.find(f, "daily/wheel_nav", (232, 1017, 0, 220), 0.9, false)
 }
 
+fn spin_button(v: &Templates, f: &Frame) -> Option<Point> {
+    // The native HD lettering has a different shadow from the smaller UI.
+    ["daily/wheel_spin", "daily/wheel_spin_hd"].iter()
+        .find_map(|key| v.find(f, key, SPIN, 0.90, true))
+}
+
 fn wheel_visible(v: &Templates, f: &Frame) -> bool {
-    page(v, f) == Page::Wheel
-        && activity(v, f)
+    // Fireworks and announcements can cover the title during a spin.
+    // Check the two controls unique to this event in their own regions.
+    activity(v, f)
         && v.find(
             f,
             "daily/wheel_currency",
@@ -250,7 +257,7 @@ fn wheel_visible(v: &Templates, f: &Frame) -> bool {
             false,
         )
         .is_some()
-        && v.find(f, "daily/wheel_spin", SPIN, 0.90, true).is_some()
+        && spin_button(v, f).is_some()
 }
 fn checked(v: &Templates, f: &Frame) -> bool {
     v.find(f, "daily/wheel_checked", SKIP, 0.90, false)
@@ -456,7 +463,7 @@ fn wheel(s: &Screen, mut f: Frame, stop: Option<&Path>) -> Result<(Frame, u64)> 
             continue;
         }
         let button =
-            s.v.find(&f, "daily/wheel_spin", SPIN, 0.90, true)
+            spin_button(s.v, &f)
                 .filter(|&p| button_color(s.v, &f, p, false))
                 .context("หมุนลุ้นโชค -> ปุ่มหมุนยังไม่พร้อม")?;
         if stopped(stop) {
@@ -813,7 +820,7 @@ pub fn inspect(v: &Templates, f: &Frame) -> serde_json::Value {
     let badges = badges(v, f);
     serde_json::json!({
         "wheel_tab":wheel_tab(v,f),
-        "wheel":if kind==Page::Wheel {Some(serde_json::json!({"tickets":stock(v,f).map(|n|n!=Stock::Empty),"skip":checked(v,f),"button":v.find(f,"daily/wheel_spin",SPIN,0.9,true).is_some_and(|p|button_color(v,f,p,false))}))}else{None},
+        "wheel":if kind==Page::Wheel {Some(serde_json::json!({"tickets":stock(v,f).map(|n|n!=Stock::Empty),"skip":checked(v,f),"button":spin_button(v, f).is_some_and(|p|button_color(v,f,p,false))}))}else{None},
         "sweet":if kind == Page::Sweet {Some(serde_json::json!({"left":sweet_left(v,f),"tile":sweet_tile(v,f)}))}else{None},
         "menu_activity":menu_activity(v,f),
         "activity": activity(v, f),
@@ -844,6 +851,33 @@ mod tests {
                 bgr: crate::viewport::expand(&v, &raw.bgr, 3),
             })
         };
+        let mut wheel = load("wheel_ticket")?;
+        assert_eq!(page(&v, &wheel), Page::Wheel);
+        let ticket = stock(&v, &wheel);
+        assert!(matches!(ticket, Some(Stock::Tickets(_))));
+        assert!(!checked(&v, &wheel));
+        let skip = v.find(&wheel, "daily/wheel_unchecked", SKIP, 0.92, false).unwrap();
+        let (x, y) = crate::viewport::input(crate::viewport::HALF, skip)?;
+        assert!((x - 915).abs() <= 5 && (y - 489).abs() <= 5);
+        let enabled = load("wheel_skip")?;
+        assert!(checked(&v, &enabled));
+        assert_eq!(stock(&v, &enabled), ticket);
+        assert_eq!(stock(&v, &load("wheel_empty")?), Some(Stock::Empty));
+        let other = load("wheel_nav")?;
+        assert!(wheel_tab(&v, &other).is_some());
+        assert!(!wheel_visible(&v, &other));
+        assert_eq!(stock(&v, &other), None);
+        // Removing the balance, ticket icon or button must not authorize a spin.
+        let original = wheel.clone();
+        for (top, bottom, left, right) in [STOCK, SPIN, (932, 1050, 993, 1150)] {
+            wheel.bgr.copy_from_slice(&original.bgr);
+            for y in top..bottom {
+                let offset = (y * 1920 + left) as usize * 3;
+                wheel.bgr[offset..offset + (right - left) as usize * 3].fill(0);
+            }
+            assert!(stock(&v, &wheel).is_none());
+        }
+
         for (file, expected, all, singles) in [
             ("online", Page::Online, true, 8),
             ("standard", Page::Standard, true, 0),
