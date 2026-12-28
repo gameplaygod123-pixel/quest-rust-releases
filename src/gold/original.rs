@@ -2,6 +2,8 @@
 //! jump-confirmation state from the newer route planner is used here.
 use super::*;
 
+const CLEAR_FRAMES: u32 = 5;
+
 fn legacy_hud((x, y): Point) -> bool {
     const ORIGINAL_HUD: &[Region] = &[
         (0, 200, 0, 560),

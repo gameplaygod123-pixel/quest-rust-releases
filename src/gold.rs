@@ -1,4 +1,5 @@
 //! Gold Dungeon farming flow, adapted to the Quest Rust Native renderer.
+mod confirm;
 mod original;
 use crate::{frame::Frame, game::*, vision::*};
 use anyhow::{bail, ensure, Context, Result};
@@ -22,7 +23,7 @@ const MAP_SPEED: f64 = 90.0;
 const MAP_SCALE: f64 = 4.6;
 const FLOOR_HEIGHT: f64 = 190.0;
 const SAME_FLOOR: i32 = 90;
-const CLEAR_FRAMES: u32 = 5;
+const CLEAR_FRAMES: u32 = 3;
 const EMPTY_LIMIT: u32 = 40; // Legacy hunter only.
 // The jump pads are too close together to see both ends of the bottom floor.
 const BOTTOM_SWEEP: [f64; 2] = [98., 253.];
@@ -468,7 +469,8 @@ fn small_plate(v: &Templates, f: &Frame, previous: Option<Point>) -> Option<Poin
         if low >= 135 && high - low < 44 { 255 } else { 0 }
     }).collect();
     let mut labels = Vec::new();
-    for b in label_blobs(v, &neutral, w) {
+    let blobs = label_blobs(v, &neutral, w);
+    for b in &blobs {
         let x = b.x + b.w / 2;
         let y = b.y + b.h;
         if !(35..=260).contains(&b.w) || !(9..=24).contains(&b.h)
@@ -504,7 +506,15 @@ fn small_plate(v: &Templates, f: &Frame, previous: Option<Point>) -> Option<Poin
             letters += i32::from(strokes[0] >= 5 && strokes[1] >= 5);
             backed += i32::from(dark >= 62);
         }
-        if letters >= 7 && backed >= 11 {
+        // The name can be just above the chat HUD and its guild line
+        // inside it. Only use that line to corroborate a coloured title.
+        let guild = || blobs.iter().any(|g| {
+            (32..=235).contains(&g.w) && (8..=24).contains(&g.h) && g.area >= 105.
+                && (g.x + g.w/2 - x).abs() <= 20
+                && (19..=33).contains(&(g.y + g.h - y))
+                && dark_ratio(f, (g.y - 5, g.y, g.x, g.x+g.w)) >= 0.48
+        });
+        if (letters >= 7 && backed >= 11) || (letters >= 8 && backed >= 6 && guild()) {
             labels.push((x,y));
         }
     }
@@ -717,6 +727,29 @@ fn gold_field(v: &Templates, frame: &Frame) -> bool {
 }
 
 fn hp_ratio(v: &Templates, frame: &Frame) -> f64 {
+    if v.half_ui() {
+        // The white numbers obscure a large part of the red fill. Estimate
+        // its length on both edges instead of subtracting those letters.
+        // The floating controller may cover the first 24 pixels.
+        const WIDTH: usize = 206;
+        let mut lengths = [20, 21, 22, 34, 35, 36].map(|y| {
+            let mut end = 0;
+            let mut hits = 0;
+            for (i, p) in pixels(frame, (y, y + 1, 80, 80 + WIDTH as i32)).enumerate() {
+                if p[2] >= 170 && p[2].saturating_sub(p[0].max(p[1])) >= 95
+                    && p[0].abs_diff(p[1]) <= 36
+                {
+                    end = i + 1;
+                    hits += 1;
+                } else if (end == 0 && i >= 28) || (end != 0 && i >= end + 6) {
+                    break;
+                }
+            }
+            if hits >= 4 { end } else { 0 }
+        });
+        lengths.sort_unstable();
+        return (lengths[2] + lengths[3]) as f64 / (2 * WIDTH) as f64;
+    }
     color_ratio(v, frame, (20, 37, 80, 300), |p| red(p, 110, 100))
 }
 
@@ -746,6 +779,107 @@ fn can_pause_clear(obs: &Observation, anchor: Option<(Point, i32)>, missing: u32
             .all(|&(_, my)| (my - player_y).abs() > SAME_FLOOR + 15)
 }
 
+fn enemy_bar(frame: &Frame, (x, y): Point, depth: i32) -> bool {
+    if x < 60 || x > 1810 || !(52..=1022).contains(&y) {
+        return false;
+    }
+    let bar = |p: &[u8]| {
+        p[2] > 190 && p[1] < 145 && p[0] < 155
+            && p[2] - p[1] > 90 && p[1].abs_diff(p[0]) < 32
+    };
+    (y + 2..y + depth).any(|r| {
+        (r..r + 2).all(|row| {
+            pixels(frame, (row, row + 1, x - 60, x - 36)).filter(|p| bar(p)).count() >= 8
+                && pixels(frame, (row, row + 1, x - 70, x - 60)).filter(|p| bar(p)).count() < 3
+        })
+    })
+}
+
+// A 540p level prefix is only a few pixels high. Find the thin, horizontal
+// health bar first and verify the text immediately above it. A skill effect
+// or lava can contain red pixels but usually continues well past the bar.
+fn small_enemies(frame: &Frame) -> Vec<Point> {
+    let w = frame.width as usize;
+    let red_line = |p: &[u8]| {
+        p[2] >= 155 && p[1] < 90 && p[0] < 105
+            && p[2] - p[1] >= 112 && p[1].abs_diff(p[0]) < 32
+    };
+    let mut candidates = Vec::new();
+    for y in 32..frame.height as usize - 10 {
+        let mut start = 0;
+        for (x, p) in frame.bgr[y*w*3..(y+1)*w*3].chunks_exact(3).enumerate() {
+            if red_line(p) { continue; }
+            let left = start;
+            start = x+1;
+            let width = x-left;
+            if !(5..=245).contains(&width) || left < 2 || left + 105 >= w {
+                continue;
+            }
+            let point = (left as i32 + 55, y as i32 - 4);
+            if in_hud(point) || (point.0 >= 1530 && (350..=438).contains(&point.1)) { continue; }
+            let n = width.min(60);
+            let filled = |row: usize| {
+                let i = row*w + left;
+                frame.bgr[i*3..(i+n)*3].chunks_exact(3).filter(|p| red_line(p)).count()
+            };
+            let core = |row: usize| {
+                let i = row*w + left;
+                frame.bgr[i*3..(i+n)*3].chunks_exact(3)
+                    .filter(|p| p[2] >= 195 && p[2].saturating_sub(p[1]) >= 150 && p[0] < 80).count()
+            };
+            // Dim lava can touch the bottom of a real bar. Only count
+            // its saturated core when checking vertical thickness.
+            if filled(y+1)*4 < n*3 || core(y-3)*4 > n || core(y+8)*4 > n
+                || !(y..=y+3).any(|row| core(row)*2 >= n) {
+                continue;
+            }
+            if !mob_plate(frame, point) { continue; }
+            let mut rows = 0;
+            let mut thirds = [0; 3];
+            let mut dark = 0;
+            for row in y-24..y-5 {
+                let i = row*w + left + 5;
+                let mut letters = 0;
+                for (col,p) in frame.bgr[i*3..(i+95)*3].chunks_exact(3).enumerate() {
+                    let lo = p[0].min(p[1]).min(p[2]);
+                    let hi = p[0].max(p[1]).max(p[2]);
+                    dark += usize::from(hi < 136);
+                    if lo >= 142 && hi - lo <= 48 {
+                        letters += 1;
+                        thirds[col/32] += 1;
+                    }
+                }
+                rows += usize::from(letters >= 9);
+            }
+            // A broken bar can leave a second fragment under the tail of
+            // the same name. Check for text across the plate, not one end.
+            let spread = thirds.iter().filter(|&&n| n >= 20).count() >= 2;
+            if rows >= 7 && spread && (width >= 18 || (rows >= 9 && dark >= 800 && thirds.iter().all(|&n| n >= 50))) {
+                candidates.push((width, point));
+            }
+        }
+    }
+    candidates.sort_unstable_by(|a,b| b.0.cmp(&a.0));
+    let mut result: Vec<Point> = Vec::new();
+    for (_, p) in candidates {
+        if result.iter().all(|&(x,y)| (p.0-x).abs() >= 50 || (p.1-y).abs() >= 12) {
+            result.push(p);
+        }
+    }
+    result
+}
+
+// At 540p a guild tag can match the level prefix. Only suppress the
+// aligned lower line of the player label, never a confirmed enemy HP bar.
+fn remove_guild_tag(frame: &Frame, obs: &mut Observation) {
+    let Some((px, py)) = obs.player else { return };
+    // The lava below the tag also passes a red-pixel check at +8..14.
+    // Only the strip immediately below the letters can be a health bar.
+    obs.mobs.retain(|&(x, y)| {
+        (px - x).abs() > 32 || !(22..=38).contains(&(y - py)) || enemy_bar(frame, (x, y), 7)
+    });
+}
+
 fn observe(v: &Templates, frame: &Frame, previous: Option<Point>) -> Result<Observation> {
     ensure!(landscape(frame), "ดันทองต้องใช้ภาพ 1920×1080 หรือ 960×540");
     if dungeon_cleared(frame) {
@@ -755,6 +889,14 @@ fn observe(v: &Templates, frame: &Frame, previous: Option<Point>) -> Result<Obse
             marker: None,
             cleared: true,
         });
+    }
+    if v.half_ui() {
+        let mobs = small_enemies(frame);
+        let marks: Vec<_> = mobs.iter().map(|&(x,y)| (x-50, y-22)).collect();
+        let player = player(v, frame, &marks, previous).filter(|&(x,y)| {
+            mobs.iter().all(|&(mx,my)| (mx-x).abs() > 40 || (my-y).abs() > 18)
+        });
+        return Ok(Observation { mobs, player, marker: map_pin(v, frame), cleared: false });
     }
     let mut marks = level_marks(v, frame)?;
     // Bright effects can wash out the level prefix. Only accept weaker
@@ -771,14 +913,7 @@ fn observe(v: &Templates, frame: &Frame, previous: Option<Point>) -> Result<Obse
                 }
                 // A nearly defeated mob may have just 10 coloured pixels
                 // remaining. Require a left-aligned start and two matching rows.
-                let strip = (y+24..y+36).any(|r| {
-                    let bar = |p: &[u8]| p[2] > 190 && p[1] < 145 && p[0] < 155
-                        && p[2] - p[1] > 90 && p[1].abs_diff(p[0]) < 32;
-                    (r..r+2).all(|row| {
-                        pixels(frame, (row, row+1, x-10, x+14)).filter(|p| bar(p)).count() >= 8
-                            && pixels(frame, (row, row+1, x-20, x-10)).filter(|p| bar(p)).count() < 3
-                    })
-                });
+                let strip = enemy_bar(frame, (x + 50, y + 22), 14);
                 if strip && mob_plate(frame, (x+50,y+22)) && marks.iter()
                     .all(|&(mx,my)| (mx-x).abs() >= 25 || (my-y).abs() >= 10) {
                     marks.push((x,y));
@@ -881,7 +1016,7 @@ impl Tracker {
                 }
             }
             self.pending = candidate;
-            for mob in backup.mobs {
+            for mob in backup.mobs.into_iter().filter(|_| !v.half_ui()) {
                 if obs.mobs.iter().all(|&(x,y)| (x-mob.0).abs() > 45 || (y-mob.1).abs() > 25) {
                     obs.mobs.push(mob);
                 }
@@ -905,12 +1040,15 @@ impl Tracker {
                 self.marker = None;
             }
         }
+        if v.half_ui() {
+            remove_guild_tag(frame, obs);
+        }
         Ok(recovered)
     }
 }
 
 // Floor values are relative to the minimap ledge, not screen coordinates.
-// Only the middle ledge is split. Cross it via the continuous floor below.
+// Cross the split ledges on bands 1 and 4 via the continuous floor below.
 const LEFT: f64 = 145.;
 const RIGHT: f64 = 208.;
 // Land away from the middle gap even if the character drifts during takeoff.
@@ -940,6 +1078,19 @@ struct Survey {
     stalled: u8,
 }
 impl Survey {
+    // Only the next ledge matters. A monster two floors higher must not
+    // send us back across the gap we just cleared.
+    fn aim_above(&mut self, pin: Point, player: Option<Point>, mobs: &[Point]) {
+        if self.cross_to.is_some() || !matches!(floor_band(pin.1), 0 | 3) { return; }
+        let Some((px, py)) = player else { return; };
+        let nearest = mobs.iter()
+            .filter(|&&(_, y)| (125..=310).contains(&(py-y)))
+            .min_by_key(|&&(x, _)| (x-px).abs());
+        if let Some(&(x, _)) = nearest {
+            let dest = side(pin.0 + ((x-px) as f64 / MAP_SCALE).round() as i32);
+            self.cross_to = Some(dest);
+        }
+    }
     // On the split ledge the nearest label in screen space can be across
     // the gap. Prefer reachable enemies, then cross via the floor below.
     fn across(&self, p: Point, dx: i32) -> bool {
@@ -951,9 +1102,12 @@ impl Survey {
     }
     fn next_step(&mut self, p: Point, above: bool) -> Option<f64> {
         let band = floor_band(p.1);
-        // A split ledge is not walkable from end to end. An unseen ledge
-        // is not evidence of a mob. Only a confirmed target warrants a drop.
-        if matches!(band, 1 | 4) && above {
+        // Crossing the gap has priority over another sweep of the floor
+        // we just cleared. Recheck for enemies during every movement.
+        if let Some(dest) = self.cross_to.filter(|_| matches!(band, 0 | 3)) {
+            return (side(p.0) != dest).then_some(point_for(dest));
+        }
+        if above && band < 5 {
             self.seen[band][side(p.0)] = true;
             return None;
         }
@@ -1263,6 +1417,16 @@ fn on_gold_map(v: &Templates, f: &Frame) -> bool {
         return true;
     }
     let exit = v.find(f, "gold/inside_exit", (0, 82, 1660, 1785), 0.90, false).is_some();
+    // The bright ledge behind the translucent title reduces correlation
+    // as the camera moves. Confirm the exit, pin and dungeon geometry too.
+    if exit && v.half_ui()
+        && v.find(f, "gold/map_name", (76, 115, 1610, 1738), 0.76, true).is_some()
+        && yellow_stem(f, true, true).is_some()
+        && (v.find(f, "gold/floor_anchor", (129, 350, 1625, 1840), 0.73, true).is_some()
+            || v.find(f, "gold/upper_ledge", (208, 283, 1625, 1840), 0.82, true).is_some())
+    {
+        return true;
+    }
     // The exit icon can disappear during combat. Require the HUD and
     // overlapping title and floor labels when the exit is hidden.
     let name = v.find(f, "gold/map_name", title, 0.82, true);
@@ -1292,7 +1456,9 @@ fn confirm_entry(v: &Templates, f: &Frame) -> Option<Point> {
         0.95,
         true,
     )?;
-    v.find(f, "gold/confirm_title", (461, 525, 832, 1090), 0.94, true)?;
+    // The long title reference includes the numeral 1. Check the
+    // digit-free heading here, then verify the selected number separately.
+    v.find(f, "gold/confirm_gold", (461, 525, 832, 1090), 0.94, true)?;
     v.find(f, "gold/confirm_button", (660, 764, 990, 1270), 0.94, false)
 }
 
@@ -1372,14 +1538,8 @@ fn enter_gold(s: &Screen, mut frame: Frame, stop: Option<&Path>, preview: bool) 
                 "ดันทอง -> ชื่อดันในหน้าต่างไม่ตรงกับรายการที่เลือก"
             );
             if *floor <= 2 {
-                let digit = if *floor == 1 {
-                    "gold/confirm_one"
-                } else {
-                    "gold/confirm_two"
-                };
                 ensure!(
-                    s.v.find(&frame, digit, (466, 531, 1018, 1080), 0.92, true)
-                        .is_some(),
+                    confirm::matches(s.v, &frame, *floor),
                     "ดันทอง -> เลขชั้นไม่ตรง"
                 );
             }
@@ -1527,6 +1687,7 @@ pub fn run(
     route_test: bool,
     preview: bool,
     original_mode: bool,
+    in_dungeon: bool,
     stop_file: Option<&Path>,
 ) -> Result<u64> {
     ensure!(
@@ -1562,10 +1723,13 @@ pub fn run(
         );
         s.say("ทดสอบเส้นทาง -> หยุดก่อนขึ้นชั้นบนสุด");
     }
-    if s.rejoin_if_needed(&initial, stop_file)? && stopped(stop_file) {
+    if in_dungeon {
+        ensure!(on_gold_map(s.v, &initial) && gold_field(s.v, &initial),
+            "ทดสอบในดันเท่านั้น ไม่พบสนามดันทอง");
+    } else if s.rejoin_if_needed(&initial, stop_file)? && stopped(stop_file) {
         return Ok(0);
     }
-    if !enter_gold(s, s.ensure_landscape()?, stop_file, preview)? || preview {
+    if (!in_dungeon && !enter_gold(s, s.ensure_landscape()?, stop_file, preview)?) || preview {
         return Ok(0);
     }
     let mut recovery = MapRecovery::default();
@@ -1606,7 +1770,7 @@ pub fn run(
             s.say("ทดสอบเส้นทาง -> หยุดเพราะสนามหรือ HP ไม่พร้อม");
             return Ok(0);
         }
-        if s.rejoin_if_needed(&frame, stop_file)? {
+        if !in_dungeon && s.rejoin_if_needed(&frame, stop_file)? {
             if stopped(stop_file) {
                 return Ok(0);
             }
@@ -1629,6 +1793,10 @@ pub fn run(
             wait(0.12);
             let next = s.ensure_landscape()?;
             if finished(&next) {
+                if in_dungeon {
+                    s.say("ดันทอง -> พิชิตสำเร็จ จบการทดสอบในดัน");
+                    return Ok(1);
+                }
                 s.tap(EXIT)?;
                 s.say("ดันทอง -> พบปุ่มออกหลังพิชิตสำเร็จ กดออกแล้ว");
                 return Ok(1);
@@ -1694,6 +1862,10 @@ pub fn run(
         let mut obs = observe(s.v, &frame, tracker.last)?;
         if tracker.update(s.v, &frame, &mut obs)? {
             s.say(format!("ดันทอง -> พบผู้เล่นสำรอง {:?} หมุด {:?}", obs.player, obs.marker));
+        }
+        if in_dungeon {
+            s.say(format!("ดันทอง -> หมุด {:?} ผู้เล่น {:?} มอน {:?} HP {:.0}%",
+                obs.marker, obs.player, obs.mobs, hp*100.));
         }
         if route_test {
             let Some(pin) = obs.marker else {
@@ -1841,7 +2013,8 @@ pub fn run(
             clear_streak = 0;
             clear_anchor = None;
             if let Some(pin) = obs.marker {
-                survey.rescan(pin);
+                // A late enemy on this side does not invalidate the far side.
+                survey.seen[floor_band(pin.1)][side(pin.0)] = false;
                 jumps.launch_pin = None;
                 jumps.failures = 0;
             }
@@ -1871,7 +2044,7 @@ pub fn run(
                 let ready = toward_jump(s, position, target)?;
                 attack(s, &mut skill)?;
                 format!(
-                    "{} จุดโดด {target} | มอนชั้นนี้ {} ตัว",
+                    "{} ตำแหน่ง X={target:.1} | มอนชั้นนี้ {} ตัว",
                     if ready {
                         "ยืนตีที่"
                     } else {
@@ -1896,6 +2069,7 @@ pub fn run(
                 )
             } else if let Some(pin) = obs.marker.filter(|_| expanded(s.v, &frame)) {
                 let above = obs.mobs.is_empty() || obs.mobs.iter().any(|&(_, y)| y < my - SAME_FLOOR);
+                survey.aim_above(pin, obs.player, &obs.mobs);
                 if let Some(target) = survey.next_step(pin, above) {
                     clear_streak = 0;
                     if matches!(floor_band(pin.1), 1 | 4) && side(pin.0) != side(target as i32) {
@@ -1917,7 +2091,7 @@ pub fn run(
                     jumps.attempt(s, pin, up)?;
                     if jumps.pending.is_some() {
                         clear_streak = 0;
-                        format!("ตรวจครบสองฝั่ง -> โดด{}จากหมุด {pin:?}", if up { "ขึ้น" } else { "ลง" })
+                        format!("ไม่พบมอนชั้นนี้ -> โดด{}จากหมุด {pin:?}", if up { "ขึ้น" } else { "ลง" })
                     } else {
                         format!("เดินเข้าจุดโดดและตรวจมอนซ้ำ หมุด {pin:?}")
                     }
@@ -1941,6 +2115,69 @@ pub fn run(
 mod tests {
     use super::*;
     #[test]
+    fn survey_heads_to_the_enemy_and_retains_the_crossing() {
+        let mut r = Survey::default();
+        let pin = (175, -46);
+        let player = Some((919, 677));
+        // MuMu 0: a distant mob is on the top floor. The remaining
+        // reachable target is above us on the left ledge.
+        r.aim_above(pin, player, &[(1471, 248), (674, 401)]);
+        assert_eq!(r.next_step(pin, true), Some(LEFT));
+        r.aim_above(pin, player, &[(1180, 416)]);
+        assert_eq!(r.next_step((146, -47), true), None);
+        r.landed((132, -76));
+        assert_eq!(r.cross_to, None);
+        assert_eq!(r.next_step((132, -76), true), None);
+        r.aim_above((149, 72), Some((771, 840)), &[(1160, 636)]);
+        assert_eq!(r.next_step((149, 72), true), Some(RIGHT));
+    }
+
+    #[test]
+    fn short_health_and_lava_are_separate() {
+        let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        let rect = |f: &mut Frame, x: usize, y: usize, w: usize, h: usize, bgr: [u8; 3]| {
+            for row in y..y+h {
+                let i = (row * 1920 + x) * 3;
+                for p in f.bgr[i..i+w*3].chunks_exact_mut(3) {
+                    p.copy_from_slice(&bgr);
+                }
+            }
+        };
+        for left in [360, 720, 1070, 1240] {
+            for dx in (6..98).step_by(8) {
+                rect(&mut f, left+dx, 470, 4, 13, [220;3]);
+            }
+        }
+        rect(&mut f, 360, 491, 5, 3, [20, 16, 230]);
+        rect(&mut f, 720, 491, 80, 16, [0, 0, 240]);
+        rect(&mut f, 1070, 491, 62, 5, [25, 16, 254]);
+        rect(&mut f, 1070, 496, 64, 13, [22, 42, 170]);
+        rect(&mut f, 1240, 491, 85, 5, [22, 42, 170]);
+        let enemies = small_enemies(&f);
+        assert_eq!(enemies.len(), 2, "{enemies:?}");
+        assert!(enemies.contains(&(415, 487)));
+        assert!(enemies.contains(&(1125, 487)));
+    }
+
+    #[test]
+    fn hp_fill_is_independent_of_the_white_numerals() -> Result<()> {
+        let mut v = Templates::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("templates"))?;
+        v.prepare_half_ui();
+        let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920*1080*3] };
+        for y in 20..37 {
+            for x in 80..183 {
+                let i = (y*1920+x)*3;
+                let p = if (23..34).contains(&y) && x >= 134 { [235;3] } else { [4,5,247] };
+                f.bgr[i..i+3].copy_from_slice(&p);
+            }
+        }
+        assert_eq!(hp_ratio(&v, &f), 0.5);
+        f.bgr.fill(0);
+        assert_eq!(hp_ratio(&v, &f), 0.0);
+        Ok(())
+    }
+
+    #[test]
     fn small_dungeon_tracks_the_plate_and_narrow_pin() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut v = Templates::load(&root.join("templates"))?;
@@ -1963,7 +2200,9 @@ mod tests {
             assert_eq!(floor_band(pin.1), band);
             let (px, py) = obs.player.context("missing player")?;
             assert!((px - 770).abs() < 8 && (py - y).abs() < 8, "{kind}");
-            assert!(!obs.mobs.is_empty());
+            // Both masked fixtures contain part of a skill sprite, not
+            // a complete monster nameplate with a horizontal health bar.
+            assert!(obs.mobs.is_empty(), "{kind}: {:?}", obs.mobs);
             assert_eq!(original::detect(&v, &f, None)?.player, obs.player);
             if kind == "ledge" {
                 // The thin pin is valid on a half-size image only.
@@ -2078,6 +2317,33 @@ mod tests {
     }
 
     #[test]
+    fn guild_tag_does_not_restart_an_empty_floor_survey() {
+        let mut obs = Observation {
+            player: Some((602, 837)),
+            mobs: vec![(625, 865), (1341, 694), (675, 865)],
+            marker: Some((104, 69)),
+            cleared: false,
+        };
+        let mut frame = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        for y in 873..879 {
+            for x in 565..589 {
+                frame.bgr[(y * 1920 + x) * 3 + 2] = 250;
+            }
+        }
+        remove_guild_tag(&frame, &mut obs);
+        assert_eq!(obs.mobs, [(1341, 694), (675, 865)]);
+        for y in 868..872 {
+            for x in 565..589 {
+                let i = (y*1920+x)*3;
+                frame.bgr[i+2] = 250;
+            }
+        }
+        obs.mobs.push((625, 865));
+        remove_guild_tag(&frame, &mut obs);
+        assert!(obs.mobs.contains(&(625, 865)));
+    }
+
+    #[test]
     fn hidden_name_only_pauses_at_a_stationary_pin_with_distant_mobs() {
         let anchor = Some(((146, -47), 389));
         let mut obs = Observation {
@@ -2188,7 +2454,11 @@ mod tests {
         assert_eq!(r.next_step((134, 42), true), None);
         assert_eq!(r.cross_to, None);
         assert_eq!(r.next_step((222, 43), true), None);
-        assert_eq!(r.next_step((172, 71), true), Some(BOTTOM_SWEEP[0]));
+        assert_eq!(r.next_step((172, 71), true), None);
+        assert_eq!(r.next_step((230, -12), true), None);
+        r.cross_to = Some(1);
+        assert_eq!(r.next_step((124, 71), true), Some(RIGHT));
+        assert_eq!(r.next_step((207, 71), true), None);
     }
     #[test]
     fn survey_split_ledge() {

@@ -159,8 +159,9 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     let read_shot = |path: &Path| -> Result<(frame::Frame, &Templates)> {
         let supply = action == "supply-inspect";
         let mut f = if supply { v.decode_image(path)? } else { read_png(path)? };
-        if (f.width, f.height) == viewport::HALF || (supply && flag(args, "--half-ui")) {
-            if !supply {
+        let half = (f.width, f.height) == viewport::HALF;
+        if half || (matches!(action, "supply-inspect" | "gold-inspect") && flag(args, "--half-ui")) {
+            if half && !supply {
                 f.bgr = viewport::expand(&v, &f.bgr, 3);
                 (f.width, f.height) = viewport::FULL;
             }
@@ -207,7 +208,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     if action == "gold-inspect" {
         let original = flag(args, "--original");
         let mut tracker = gold::Tracker::default();
-        let mut files = args.iter().filter(|file| file.as_str() != "--original").peekable();
+        let mut files = args.iter().filter(|file| !matches!(file.as_str(), "--original" | "--half-ui")).peekable();
         ensure!(files.peek().is_some(), "ระบุภาพ Native PNG");
         for file in files {
             let (f, v) = read_shot(Path::new(file))?;
@@ -540,6 +541,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
                 flag(args, "--route-test"),
                 flag(args, "--preview-floor"),
                 flag(args, "--original"),
+                flag(args, "--in-dungeon"),
                 value(args, "--stop-file").map(Path::new),
             ),
             "sell" => market::sell(
