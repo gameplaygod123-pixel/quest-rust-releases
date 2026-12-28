@@ -1,4 +1,5 @@
 //! Gold Dungeon farming flow, adapted to the Quest Rust Native renderer.
+mod combat;
 mod confirm;
 mod original;
 use crate::{frame::Frame, game::*, vision::*};
@@ -1205,7 +1206,7 @@ impl Survey {
     }
     // On the split ledge the nearest label in screen space can be across
     // the gap. Prefer reachable enemies, then cross via the floor below.
-    fn across(&self, p: Point, dx: i32) -> bool {
+    fn across(p: Point, dx: i32) -> bool {
         if !matches!(floor_band(p.1), 1 | 4) || dx.abs() <= 160 {
             return false;
         }
@@ -1215,7 +1216,7 @@ impl Survey {
     fn enemy(&mut self, pin: Point, dx: i32) {
         let band = floor_band(pin.1);
         let enemy_side = if matches!(band, 1 | 4) {
-            side(pin.0) ^ usize::from(self.across(pin, dx))
+            side(pin.0) ^ usize::from(Self::across(pin, dx))
         } else {
             side(pin.0 + (f64::from(dx) / MAP_SCALE).round() as i32)
         };
@@ -1891,6 +1892,8 @@ pub fn run(
     let deadline = Instant::now() + Duration::from_secs_f64(minutes * 60.0);
     let mut skill = 0;
     let mut clear = ClearWindow::default();
+    let mut lock = combat::PinGuard::default();
+    let mut fight = combat::Fight::default();
     let mut tracker = Tracker::default();
     let mut survey = Survey::default();
     let mut returning = route_test;
@@ -1927,6 +1930,8 @@ pub fn run(
             survey = Survey::default();
             jumps = JumpCheck::default();
             clear = ClearWindow::default();
+            lock = combat::PinGuard::default();
+            fight = combat::Fight::default();
             jumps.launch_pin = None;
             lost = 0;
             s.say("ดันทอง -> รีจอยแล้ว ฟาร์มต่อ");
@@ -1955,6 +1960,8 @@ pub fn run(
         if !field || hp < 0.025 {
             tracker = Tracker::default();
             clear = ClearWindow::default();
+            lock = combat::PinGuard::default();
+            fight = combat::Fight::default();
             jumps.launch_pin = None;
             lost += 1;
             if lost >= 5 {
@@ -1997,6 +2004,7 @@ pub fn run(
         }
         if !expanded(s.v, &frame) {
             clear = ClearWindow::default();
+            fight = combat::Fight::default();
             jumps.launch_pin = None;
             recovery.retry(root, s, &frame, stop_file)?;
             continue;
@@ -2063,6 +2071,8 @@ pub fn run(
                 }
             }
             clear = ClearWindow::default();
+            lock = combat::PinGuard::default();
+            fight = combat::Fight::default();
             jumps.launch_pin = None;
             s.say(format!("ดันทอง -> {status}"));
             if jumps.failures >= 3 {
@@ -2080,10 +2090,35 @@ pub fn run(
             wait(0.2);
             continue;
         }
+        let pin = match lock.read(&obs, s.v, &frame) {
+            combat::Location::Locked(pin) => pin,
+            unavailable => {
+                clear = ClearWindow::default();
+                fight = combat::Fight::default();
+                jumps.launch_pin = None;
+                if lock.timed_out() {
+                    save_look(root, s, frame, &obs)?;
+                    bail!("ดันทอง -> อ่านหมุดไม่ได้ 20 วินาที หยุดฟาร์มและบันทึกภาพแล้ว");
+                }
+                if let combat::Location::Nudge(dx) = unavailable {
+                    s.say(format!("ดันทอง -> หมุดไม่ชัด มอนอยู่อีกฝั่ง ขยับบนแท่นเดิม {dx:+} แล้วอ่านใหม่"));
+                    combat::walk_delta(s, dx)?;
+                    wait(0.35);
+                } else if !lock.refresh(s, &frame, stop_file)? {
+                    if last_status.elapsed() >= Duration::from_secs(2) {
+                        s.say("ดันทอง -> อ่านหมุดไม่ได้ พักโจมตีและตรวจตำแหน่งใหม่");
+                        last_status = Instant::now();
+                    }
+                    wait(0.16);
+                }
+                continue;
+            }
+        };
         // Missing observations must never be interpreted as a cleared floor.
         let Some((mx, my)) = obs.player else {
             missing_frames = (missing_frames + 1).min(30);
             clear = ClearWindow::default();
+            fight = combat::Fight::default();
             jumps.launch_pin = None;
             if missing_frames == 30 {
                 // The map is still usable even if an effect obscures the name.
@@ -2114,67 +2149,38 @@ pub fn run(
             continue;
         };
         missing_frames = 0;
-        let range = platform_range(obs.marker);
-        let mut same: Vec<Point> = obs.mobs.iter().copied()
-            .filter(|&(_, y)| range.contains(&(y - my)))
-            .collect();
-        if let Some(pin) = obs.marker {
-            for &(x, _) in &same {
-                survey.enemy(pin, x - mx);
-            }
-            same.retain(|&(x, _)| !survey.across(pin, x - mx));
-        }
-        let message = if let Some((cx, _)) =
-            same.iter().copied().min_by_key(|&(x, _)| (x - mx).abs())
-        {
+        let same = combat::reachable(&mut survey, pin, (mx, my), &obs.mobs);
+        let message = if let Some(mob) = same.iter().copied().min_by_key(|&(x, _)| (x - mx).abs()) {
             clear = ClearWindow::default();
             jumps.launch_pin = None;
             jumps.failures = 0;
             survey.previous = None;
             survey.stalled = 0;
-            if let Some(position) = obs.marker.map(|p| f64::from(p.0)) {
-                let mob_map = position + f64::from(cx - mx) / MAP_SCALE;
-                let target = if (cx - mx).abs() <= 160 {
-                    position
-                } else if obs.marker.is_some_and(|p| floor_band(p.1) == 0) {
-                    mob_map.clamp(BOTTOM_SWEEP[0], BOTTOM_SWEEP[1])
-                } else if obs.marker.is_some_and(|p| floor_band(p.1) == 4) {
-                    if side(position as i32) == 0 {
-                        mob_map.clamp(130., 148.)
-                    } else {
-                        mob_map.clamp(205., 223.)
-                    }
-                } else if obs.marker.is_some_and(|p| floor_band(p.1) == 1) {
-                    if side(position as i32) == 0 {
-                        mob_map.clamp(70., LEFT)
-                    } else {
-                        mob_map.clamp(RIGHT, 280.)
-                    }
-                } else {
-                    mob_map.clamp(70., 280.)
-                };
-                let ready = toward_jump(s, position, target)?;
-                attack(s, &mut skill)?;
-                format!(
-                    "{} ตำแหน่ง X={target:.1} | มอนชั้นนี้ {} ตัว",
-                    if ready {
-                        "ยืนตีที่"
-                    } else {
-                        "เดินเข้าจุดและตี"
-                    },
-                    same.len()
-                )
-            } else {
-                attack(s, &mut skill)?;
-                format!("อ่านหมุดไม่ได้ -> ยืนตี {} ตัว", same.len())
-            }
-        } else {
-            let Some(pin) = obs.marker else {
-                clear = ClearWindow::default();
-                jumps.launch_pin = None;
-                wait(0.22);
-                continue;
+            let dx = mob.0 - mx;
+            let action = fight.plan(pin, dx, combat::fill(&frame, mob));
+            let label = match action {
+                combat::Strike::Reposition(step) => {
+                    s.say(format!("ดันทอง -> ขยับหามุมตีใหม่ {step:+} หมุด {pin:?} มอน {mob:?}"));
+                    combat::walk_delta(s, step)?;
+                    tracker = Tracker::default();
+                    wait(0.3);
+                    continue;
+                }
+                combat::Strike::Approach(target) => {
+                    toward_jump(s, f64::from(pin.0), target)?;
+                    "เดินเข้าจุดและตี"
+                }
+                combat::Strike::Face(step) => {
+                    combat::walk_delta(s, step)?;
+                    if step > 0 { "หันขวาตี" } else { "หันซ้ายตี" }
+                }
+                combat::Strike::Attack => "ยืนตี",
             };
+            if stopped(stop_file) {return Ok(0);}
+            attack(s, &mut skill)?;
+            format!("{label} หมุด {pin:?} ระยะ {dx:+} | มอนชั้นนี้ {} ตัว",same.len())
+        } else {
+            fight = combat::Fight::default();
             if !survey.clear_view(&mut clear, pin, (mx, my), &obs.mobs) {
                 jumps.launch_pin = None;
                 wait(0.20);
@@ -2553,11 +2559,10 @@ mod tests {
     }
     #[test]
     fn mob_across_middle_gap() {
-        let survey = Survey::default();
-        assert!(survey.across((148, 42), 1118 - 769));
-        assert!(survey.across((208, 43), 760 - 1151));
-        assert!(!survey.across((148, 42), 622 - 769));
-        assert!(!survey.across((148, 72), 1118 - 769));
+        assert!(Survey::across((148, 42), 1118 - 769));
+        assert!(Survey::across((208, 43), 760 - 1151));
+        assert!(!Survey::across((148, 42), 622 - 769));
+        assert!(!Survey::across((148, 72), 1118 - 769));
     }
     #[test]
     fn bottom_sweep_requires_both_ends_on_every_visit() {
