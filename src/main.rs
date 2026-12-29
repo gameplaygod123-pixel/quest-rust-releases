@@ -160,7 +160,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         let supply = action == "supply-inspect";
         let mut f = if supply { v.decode_image(path)? } else { read_png(path)? };
         let half = (f.width, f.height) == viewport::HALF;
-        if half || (matches!(action, "supply-inspect" | "gold-inspect") && flag(args, "--half-ui")) {
+        if half || (matches!(action, "supply-inspect" | "gold-inspect" | "battle-inspect") && flag(args, "--half-ui")) {
             if half && !supply {
                 f.bgr = viewport::expand(&v, &f.bgr, 3);
                 (f.width, f.height) = viewport::FULL;
@@ -191,8 +191,9 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         return Ok(());
     }
     if action == "battle-inspect" {
-        ensure!(!args.is_empty(), "ระบุภาพ Native PNG");
-        for file in args {
+        let mut files = args.iter().filter(|a| a.as_str() != "--half-ui").peekable();
+        ensure!(files.peek().is_some(), "ระบุภาพ Native PNG");
+        for file in files {
             let (f, v) = read_shot(Path::new(file))?;
             println!("{file}: {}", battle::inspect(&v, &f));
         }

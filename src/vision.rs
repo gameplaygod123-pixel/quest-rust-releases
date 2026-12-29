@@ -344,7 +344,10 @@ impl Templates {
             .collect();
         for name in [
             "daily/sweet_zero", "daily/sweet_one", "daily/sweet_two", "daily/sweet_three",
-            "daily/level_title", "launch/disconnect_message", "battle/time_zero",
+            "daily/level_title", "launch/disconnect_message",
+            "battle/lives_label", "battle/score_label", "battle/time",
+            "battle/life_0", "battle/life_1", "battle/life_2", "battle/life_3",
+            "battle/result_confirm", "battle/time_zero",
             "exchange/title",
             "exchange/icon", "exchange/mark", "exchange/check", "exchange/exit",
             "supply/hp_tab", "supply/mp_tab", "supply/key_start", "supply/key",
