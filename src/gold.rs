@@ -265,38 +265,50 @@ fn find_stem(frame: &Frame, large: bool, half_ui: bool, tinted: bool) -> Option<
     // Match the solid yellow stem. Floor edges can touch the outline and merge
     // it with the scenery when connected components are used on the whole map.
     let width = frame.width as usize;
-    let yellow = |x: usize, y: usize| {
+    let yellow = |x: usize, y: usize, tinted: bool| {
         let i = (y * width + x) * 3;
         let p = &frame.bgr[i..i + 3];
         let (blue, spread) = if tinted { (100, 50) } else { (85, 36) };
         p[0] < blue && p[1] >= 182 && p[2] >= 210 && p[2].abs_diff(p[1]) < spread
     };
     let mut best = None;
-    let mut best_count = if tinted { 35 } else if half_ui { 27 } else { 32 };
+    let minimum = if tinted { 35 } else if half_ui { 28 } else { 33 };
+    let mut best_count = 0;
     for y in region.0 + 5..region.1 - 6 {
         for x in region.2 + 3..region.3 - 3 {
-            if !yellow(x as usize, y as usize) {
+            if !yellow(x as usize, y as usize, tinted) {
                 continue;
             }
             let mut count = 0;
+            let mut solid = 0;
+            let mut continuous = true;
             for row in y - 5..=y + 5 {
+                let mut hits = 0;
                 for col in x - 2..=x + 2 {
-                    count += i32::from(yellow(col as usize, row as usize));
+                    hits += i32::from(yellow(col as usize, row as usize, tinted));
+                    if tinted {
+                        solid += i32::from(yellow(col as usize, row as usize, false));
+                    }
                 }
+                continuous &= hits >= 2;
+                count += hits;
             }
-            if count > best_count {
-                // Downsampling can reduce the stem to three solid columns.
-                // A short patch of yellow scenery cannot substitute for a stem.
-                if (tinted || count <= 32) && !(y-5..=y+5).all(|r| {
-                    (x-2..=x+2).filter(|&c| yellow(c as usize, r as usize)).count() >= 2
-                }) {
-                    continue;
-                }
-                let normalized = y - region.0 - 3 - if large { 60 } else { 0 };
-                if (-18..=85).contains(&normalized) {
-                    best_count = count;
-                    best = Some((x - region.2, normalized));
-                }
+            if count < minimum || count <= best_count {
+                continue;
+            }
+            // A short patch of scenery cannot substitute for a narrow stem.
+            if (tinted || count <= 32) && !continuous {
+                continue;
+            }
+            // A ledge can leave exactly 35 tinted pixels in several windows.
+            // Require a solid core so we lock onto the pin, not the ledge above.
+            if tinted && count == minimum && solid < 25 {
+                continue;
+            }
+            let normalized = y - region.0 - 3 - if large { 60 } else { 0 };
+            if (-18..=85).contains(&normalized) {
+                best_count = count;
+                best = Some((x - region.2, normalized));
             }
         }
     }
@@ -471,6 +483,62 @@ fn paired_name(frame: &Frame, title: &[u8], x: i32, top: i32, bottom: i32) -> bo
 // At 960x540 a bright ledge or the stone statue can resemble a one-line
 // nameplate. Verify two aligned rows instead. The title can be green or
 // blue, and the white name beneath it must have its own dark backing.
+// Effects and overlapping monster labels can merge the white name into
+// another blob. Anchor on the green title and check the name underneath.
+fn titled_name(f: &Frame, neutral: &[u8], marks: &[Point]) -> Option<Point> {
+    let w = f.width as usize;
+    let mut best = None;
+    for row in 190..930 {
+        let mut start = None;
+        let mut last = 0;
+        let mut strokes = 0;
+        for (x, p) in f.bgr[row*w*3..(row+1)*w*3].chunks_exact(3).enumerate() {
+            if p[1] >= 60 && p[1].saturating_sub(p[2]) >= 12 && p[1].saturating_sub(p[0]) >= 22 {
+                start.get_or_insert(x);
+                last = x;
+                strokes += 1;
+                continue;
+            }
+            // Bridge spaces between words but keep separate titles apart.
+            if x < last + 26 { continue; }
+            let Some(left) = start.take() else { continue };
+            let width = last + 1 - left;
+            let cx = (left + last) / 2;
+            let ink_width = std::mem::take(&mut strokes);
+            if !(120..=190).contains(&width) || ink_width < 88 || !(480..1440).contains(&cx) {
+                continue;
+            }
+            let x = cx as i32;
+            let y = row as i32;
+            if in_hud((x,y)) || dark_ratio(f, (y-2,y+3,x-55,x+55)) < 0.35 { continue; }
+            let mut rows = 0;
+            let mut bottom = 0;
+            let mut score = 0;
+            for r in row+14..row+35 {
+                let mid = r*w+cx;
+                let ink = |s: &[u8]| s.iter().filter(|&&b| b != 0).count();
+                let a = ink(&neutral[mid-42..mid]);
+                let b = ink(&neutral[mid..mid+42]);
+                if a >= 9 && b >= 9 {
+                    rows += 1;
+                    score += a+b;
+                    bottom = r as i32 + 1;
+                } else if rows > 0 { break; }
+            }
+            if !(5..=17).contains(&rows) || score < rows*30 || in_hud((x,bottom))
+                || dark_ratio(f, (bottom-rows as i32-5,bottom-rows as i32,x-36,x+36)) < 0.7
+                || marks.iter().any(|&(mx,my)| (mx+50-x).abs() <= 65 && (my+22-bottom).abs() <= 22)
+                || enemy_bar(f, (x,bottom), 10) {
+                continue;
+            }
+            if best.is_none_or(|(s,_)| score > s) {
+                best = Some((score,(x,bottom)));
+            }
+        }
+    }
+    best.map(|(_,p)| p)
+}
+
 fn small_plate(v: &Templates, f: &Frame, previous: Option<Point>, marks: &[Point]) -> Option<Point> {
     let w = f.width as usize;
     let neutral: Vec<u8> = f.bgr.chunks_exact(3).map(|p| {
@@ -478,6 +546,7 @@ fn small_plate(v: &Templates, f: &Frame, previous: Option<Point>, marks: &[Point
         let high = p[0].max(p[1]).max(p[2]);
         if low >= 135 && high - low < 44 { 255 } else { 0 }
     }).collect();
+    if let Some(p) = titled_name(f, &neutral, marks) { return Some(p); }
     let mut labels = Vec::new();
     let blobs = label_blobs(v, &neutral, w);
     for b in &blobs {
@@ -2247,6 +2316,33 @@ mod tests {
     }
 
     #[test]
+    fn wide_name_with_effect_needs_a_title_and_no_enemy_bar() {
+        let mut frame = Frame { width: 1920, height: 1080, bgr: vec![0; 1920*1080*3] };
+        let mut mask = vec![0; 1920*1080];
+        for y in 460..474 {
+            mask[y*1920+1106..y*1920+1196].fill(255);
+            mask[y*1920+1200..y*1920+1250].fill(255);
+        }
+        assert_eq!(titled_name(&frame, &mask, &[]), None);
+        for y in 435..448 {
+            for x in 1074..1228 {
+                if x % 12 < 9 {
+                    let i = (y*1920+x)*3;
+                    frame.bgr[i..i+3].copy_from_slice(&[44,108,72]);
+                }
+            }
+        }
+        assert_eq!(titled_name(&frame, &mask, &[]), Some((1150,474)));
+        assert_eq!(titled_name(&frame, &mask, &[(1100,452)]), None);
+        for y in 478..484 {
+            for x in 1090..1210 {
+                frame.bgr[(y*1920+x)*3+2] = 240;
+            }
+        }
+        assert_eq!(titled_name(&frame, &mask, &[]), None);
+    }
+
+    #[test]
     fn untitled_name_ignores_mob_labels_and_uses_the_upper_of_two_lines() {
         let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
         let mut mask = vec![0; 1920 * 1080];
@@ -2325,6 +2421,44 @@ mod tests {
         f.bgr.fill(0);
         assert_eq!(hp_ratio(&v, &f), 0.0);
         Ok(())
+    }
+
+    #[test]
+    fn split_ledge_pin_survives_the_ledge_tint() {
+        // Both 960x540 captures lost the same stem after landing. The floor
+        // shows through its middle, leaving 35 yellow pixels per 5x11 window.
+        let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        let rows = [
+            "...SS", "..SSS", "..SSS", "..SSS", "..SSS", "..tSt", "..ttt",
+            "..tt.", "..ttt", ".SSSt", "ttSSS", "..SSS", "..SSS", "..SSS",
+            "..SSS", "..SSS", "..SSS", "..SSS", "..t..",
+        ];
+        for (dy, row) in rows.iter().enumerate() {
+            for (dx, c) in row.bytes().enumerate() {
+                let i = ((236 + dy) * 1920 + 1698 + dx) * 3;
+                let color = match c {
+                    b'S' => [20, 215, 236],
+                    b't' => [93, 195, 236],
+                    _ => continue,
+                };
+                f.bgr[i..i + 3].copy_from_slice(&color);
+            }
+        }
+        assert_eq!(yellow_stem(&f, true, false), None);
+        assert_eq!(yellow_stem(&f, false, true), None);
+        assert_eq!(yellow_stem(&f, true, true), Some((144, 57)));
+
+        // Without a solid core, a continuous band of scenery is insufficient.
+        let mut faint = f.clone();
+        for p in faint.bgr.chunks_exact_mut(3) {
+            if p[2] != 0 {
+                p[0] = 93;
+            }
+        }
+        assert_eq!(yellow_stem(&faint, true, true), None);
+        // A break through the stem must not authorize movement either.
+        f.bgr[(245 * 1920 + 1698) * 3..(245 * 1920 + 1703) * 3].fill(0);
+        assert_eq!(yellow_stem(&f, true, true), None);
     }
 
     #[test]
