@@ -138,150 +138,9 @@ pub enum AutoState {
     Off(Point),
 }
 
-// The HUD lettering is opaque even when the scene moves behind its disk.
-// Compare the strokes and gaps at native scale, ignoring the background colour.
-fn auto_letters(label: &Frame, f: &Frame, (x, y): Point) -> bool {
-    let white = |c: &[u8]| {
-        let hi = c[0].max(c[1]).max(c[2]);
-        let lo = c[0].min(c[1]).min(c[2]);
-        lo >= 148 && hi - lo < 45
-    };
-    let mut strokes = 0;
-    let mut gaps = 0;
-    let mut missing = 0;
-    let mut extra = 0;
-    for (i, p) in label.bgr.chunks_exact(3).enumerate() {
-        let u = x + (i % label.width as usize) as i32 - label.width as i32 / 2;
-        let w = y + (i / label.width as usize) as i32 - label.height as i32 / 2;
-        let pos = ((w * f.width as i32 + u) * 3) as usize;
-        let lit = white(&f.bgr[pos..pos + 3]);
-        if white(p) {
-            strokes += 1;
-            missing += i32::from(!lit);
-        } else {
-            gaps += 1;
-            extra += i32::from(lit);
-        }
-    }
-    strokes > 0 && gaps > 0 && missing * 100 <= strokes * 7 && extra * 100 <= gaps * 6
-}
-
-// Dungeon UI can show the same letters on a disabled grey disk.
-fn disabled_auto(f: &Frame, (x, y): Point) -> bool {
-    // The disabled disk is opaque on both sides of the label. Grey sky
-    // above an idle field button alone is not a disabled dungeon control.
-    [-20, 11].into_iter().all(|dy| {
-        pixels(f, (y + dy, y + dy + 9, x - 13, x + 13))
-            .filter(|c| c[0] > 95 && c[0].abs_diff(c[1]) < 12 && c[0].abs_diff(c[2]) < 12)
-            .count() > 175
-    })
-}
-
-fn auto_ring(f: &Frame, (x, y): Point) -> (usize, usize, [usize; 4]) {
-    let mut dark = 0;
-    let mut green = 0;
-    let mut quadrants = [0; 4];
-    for dy in -27i32..=27 {
-        for dx in -27i32..=27 {
-            if !(400..=729).contains(&(dx * dx + dy * dy)) {
-                continue;
-            }
-            let i = ((y + dy) as usize * f.width as usize + (x + dx) as usize) * 3;
-            let c = &f.bgr[i..i + 3];
-            dark += usize::from(c.iter().all(|&channel| channel < 90));
-            if c[1] > 100 && c[1].saturating_sub(c[2]) > 23 && c[1].saturating_sub(c[0]) > 22 {
-                green += 1;
-                quadrants[usize::from(dx >= 0) + 2 * usize::from(dy >= 0)] += 1;
-            }
-        }
-    }
-    (dark, green, quadrants)
-}
-
-// Read-only shortcut for a previously confirmed field. Never infer OFF or
-// produce a tap from a partial image. Fall back to farm_auto on any doubt.
-pub const AUTO_REGION: Region = (640, 745, 1590, 1725);
-pub fn field_auto_on(v: &Templates, button: &Frame) -> bool {
-    let (top, bottom, left, right) = AUTO_REGION;
-    if (button.width, button.height) != ((right - left) as u32, (bottom - top) as u32) {
-        return false;
-    }
-    let center = v
-        .find(
-            button,
-            "launch/farm_field_label",
-            (674 - top, 703 - top, 1627 - left, 1690 - left),
-            0.91,
-            true,
-        )
-        .or_else(|| v.find(button, "launch/farm_label", WHOLE, 0.55, true))
-        .or_else(|| {
-            v.get("launch/farm_field_on")
-                .and_then(|t| v.best(button, t, WHOLE, true))
-                .filter(|(score, _)| *score >= 0.64)
-                .map(|(_, p)| p)
-        });
-    let Some((x, y)) = center else {
-        return false;
-    };
-    if x < 27 || y < 30 || x + 27 >= button.width as i32 || y + 30 >= button.height as i32 {
-        return false;
-    }
-    let (_, green, quadrants) = auto_ring(button, (x, y));
-    green >= 170 && quadrants.iter().all(|&n| n >= 16)
-        && field_disk_state(auto_arcs(button, (x, y))) == Some(true)
-}
-
-// The upper green arc has a dark rim just outside it. The lower arc
-// has a dark gap just inside it. Leaves behind the idle disk can be
-// green throughout, but do not trace both of these curved edges.
-fn auto_arcs(f: &Frame, (x, y): Point) -> (usize, usize) {
-    let mut upper = 0;
-    let mut lower = 0;
-    for dx in -19i32..=19 {
-        let dy = ((625 - dx * dx) as f32).sqrt().round() as i32;
-        for sign in [-1, 1] {
-            let mut peak = 0u8;
-            let mut shade = u8::MAX;
-            for offset in -5..=5 {
-                let row = y + sign * (dy + offset);
-                let i = (row as usize * f.width as usize + (x + dx) as usize) * 3;
-                let c = &f.bgr[i..i + 3];
-                if (sign < 0 && offset >= 0) || (sign > 0 && offset <= -2) {
-                    shade = shade.min(c[1]);
-                } else if c[1] > 138 && c[1].saturating_sub(c[2]) > 28
-                    && c[1].saturating_sub(c[0]) > 22 {
-                    peak = peak.max(c[1]);
-                }
-            }
-            if peak.saturating_sub(shade) >= 52 {
-                if sign < 0 { upper += 1; } else { lower += 1; }
-            }
-        }
-    }
-    (upper, lower)
-}
-
-fn field_disk_state((upper, lower): (usize, usize)) -> Option<bool> {
-    if upper >= 22 && lower >= 10 {
-        Some(true)
-    } else if upper <= 3 && lower < 32 {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn auto_rejects_incomplete_arcs() {
-    assert_eq!(field_disk_state((39, 39)), Some(true));
-    assert_eq!(field_disk_state((0, 0)), Some(false));
-    assert_eq!(field_disk_state((0, 28)), Some(false));
-    assert_eq!(field_disk_state((18, 21)), None);
-    assert_eq!(field_disk_state((35, 0)), None);
-    assert_eq!(field_disk_state((0, 39)), None);
-}
+mod auto_button;
+pub use auto_button::{farm_auto, field_auto_on, AUTO_REGION};
+pub(crate) use auto_button::{inspect_auto, visible_auto};
 
 #[cfg(test)]
 #[test]
@@ -289,6 +148,8 @@ fn auto_rejects_incomplete_arcs() {
 fn check_auto_samples() -> anyhow::Result<()> {
     let root = std::path::PathBuf::from(std::env::var_os("AUTO_CASES").expect("set AUTO_CASES"));
     let v = Templates::load(&std::env::current_dir()?.join("templates"))?;
+    let mut half = Templates::load(&std::env::current_dir()?.join("templates"))?;
+    half.prepare_half_ui();
     let mut errors = 0;
     for (mode, expected) in [("On", Some(true)), ("Off", Some(false)), ("None", None)] {
         let mut total = 0;
@@ -297,13 +158,17 @@ fn check_auto_samples() -> anyhow::Result<()> {
             if path.extension().is_none_or(|ext| ext != "png") {
                 continue;
             }
-            let frame = v.decode_image(&path)?;
-            if !landscape(&frame) {
-                println!("Skip non-native image: {}", path.display());
-                continue;
-            }
-            let state = farm_auto(&v, &frame);
-            let quick = field_auto_on(&v, &crop(&frame, AUTO_REGION));
+            let mut frame = v.decode_image(&path)?;
+            let reader = if (frame.width, frame.height) == crate::viewport::HALF {
+                frame.bgr = crate::viewport::expand(&half, &frame.bgr, 3);
+                (frame.width, frame.height) = crate::viewport::FULL;
+                &half
+            } else {
+                ensure!(landscape(&frame), "unexpected resolution: {}", path.display());
+                &v
+            };
+            let state = farm_auto(reader, &frame);
+            let quick = field_auto_on(reader, &crop(&frame, AUTO_REGION)) && auto_button::auto_hud(reader, &frame);
             if quick && expected != Some(true) {
                 errors += 1;
                 println!("{}: unexpected fast AUTO confirmation", path.display());
@@ -319,95 +184,6 @@ fn check_auto_samples() -> anyhow::Result<()> {
     }
     assert_eq!(errors, 0);
     Ok(())
-}
-
-// A 960x540 capture has already been upscaled. Compare the native AUTO
-// letter strokes and gaps at their fixed HUD position, independent of the map.
-fn half_auto_label(f: &Frame) -> Option<Point> {
-    const LABEL: [&[u8; 27]; 9] = [
-        b"689999888746888999987899998",
-        b"8aaaaaa9a95799aaabb979baaaa",
-        b"8aaaaaaaa95899999ba87ab99aa",
-        b"8aaaaaaaa958a9768b967aa779a",
-        b"8abaaaaaa958a9658b966aa679a",
-        b"8abaaaaaa968a9658b966aa679a",
-        b"8aa78aaaaa79a9658b966aa88aa",
-        b"8a968aaaababba658b956abaaba",
-        b"788568989aaa9854697558aaaa9",
-    ];
-    let mut samples = [(0.0, 0.0); 27 * 9];
-    for (y, row) in LABEL.iter().enumerate() {
-        for (x, &level) in row.iter().enumerate() {
-            let start = ((680 + 2*y) * f.width as usize + 1632 + 2*x) * 3;
-            let p = &f.bgr[start..start+3];
-            let brightness = p[0].min(p[1]).min(p[2]);
-            let reference = (level as char).to_digit(16)?;
-            samples[y * 27 + x] = (brightness as f32, reference as f32);
-        }
-    }
-    (crate::vision::hud_similarity(&samples) >= 0.91).then_some((1658, 688))
-}
-
-pub fn farm_auto(v: &Templates, f: &Frame) -> Option<AutoState> {
-    if !landscape(f) {
-        return None;
-    }
-    let region = AUTO_REGION;
-    // The field HUD has a translucent button. Combat effects behind the
-    // lettering change its background, but the green ring remains visible.
-    let active = v.best(f, v.get("launch/farm_field_on")?, region, true)?;
-    let idle = v.best(f, v.get("launch/farm_field_off")?, region, true)?;
-    let label = v.find(f, "launch/farm_label", region, 0.55, true);
-    // The idle field font uses different antialiasing. Locate the letters
-    // without including the translucent background or the green indicator.
-    let field_label = v.find(f, "launch/farm_field_label", (674, 703, 1627, 1690), 0.91, true)
-        .or_else(|| v.find(f, "launch/farm_dark_label", (674, 703, 1627, 1690), 0.91, true))
-        .or_else(|| {
-            // Bright scenery lowers correlation. Verify both glyphs and gaps
-            // at the two native text baselines before considering a field tap.
-            let text = v.get("launch/farm_label")?;
-            (688..=689).map(|cy| (1658, cy)).find(|&p| auto_letters(text, f, p))
-        });
-    let field_label = field_label.or_else(|| {
-        if v.half_ui() { half_auto_label(f) } else { None }
-    });
-    let (x, y) = field_label
-        .or(label)
-        .unwrap_or(if active.0 >= idle.0 { active.1 } else { idle.1 });
-    let (_, green, quadrants) = auto_ring(f, (x, y));
-    if let Some(center) = field_label {
-        if disabled_auto(f, center) {
-            return None;
-        }
-        // A bright map can hide the shadow used by the arc detector.
-        // A complete green ring can only suppress a tap, never trigger one.
-        if v.half_ui() && green >= 300 && quadrants.iter().all(|&n| n >= 40) {
-            return Some(AutoState::On(center));
-        }
-        match field_disk_state(auto_arcs(f, center)) {
-            Some(true) => return Some(AutoState::On(center)),
-            Some(false) if (center.0 - 1658).abs() <= 2 && (center.1 - 689).abs() <= 2
-                && v.find(f, "launch/ingame_menu", (0, 120, 1700, 1920), 0.88, false).is_some() =>
-                return Some(AutoState::Off(center)),
-            _ => return None,
-        }
-    }
-    if green >= 170 && quadrants.iter().all(|&n| n >= 16) {
-        return (label.is_some() || active.0 >= 0.64).then_some(AutoState::On((x, y)));
-    }
-    if idle.0 >= 0.83 && idle.0 - active.0 >= 0.04 && green < 60 {
-        return Some(AutoState::Off(idle.1));
-    }
-    // A disabled dungeon button has an opaque grey disk around the letters.
-    let on = v.best(f, v.get("launch/farm_auto_on")?, region, false)?;
-    let off = v.best(f, v.get("launch/farm_auto_off")?, region, false)?;
-    if on.0 >= 0.80 && on.0 - off.0 >= 0.07 {
-        Some(AutoState::On(on.1))
-    } else if off.0 >= 0.80 && off.0 - on.0 >= 0.07 {
-        Some(AutoState::Off(off.1))
-    } else {
-        None
-    }
 }
 
 pub fn loading_screen(v: &Templates, f: &Frame) -> bool {

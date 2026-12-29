@@ -13,6 +13,7 @@ const MAP_NAME: Region = (76, 114, 1594, 1815);
 fn stable_field(v: &Templates, raw: &[u8]) -> Result<bool> {
     let area = |r| Frame::renderer_region(1920, 1080, raw, r);
     if !field_auto_on(v, &area(AUTO_REGION)?)
+        || crate::zone::overlay_raw(v, raw)
         || crate::zone::hud_zone(&area(crate::zone::HUD)?).is_none()
         || v.find(
             &area((0, 120, 1700, 1920))?,
@@ -83,17 +84,14 @@ fn auto_conflict(state: AutoState, image: Option<AutoState>) -> bool {
 }
 
 fn field_auto(s: &Screen, frame: &Frame, source: &mut Option<crate::auto_ram::Reader>, stop_file: Option<&Path>) -> Result<Option<AutoState>> {
-    let Some(reader) = source else {
-        return Ok(farm_auto(s.v, frame));
-    };
     // A dialog can obscure the field while the RAM flag stays set.
-    // Check the field HUD only, never the AUTO pixels.
-    if !landscape(frame)
-        || !s.seen(frame, "launch/ingame_menu", (0,120,1700,1920), 0.88)
-        || crate::supply::potion_dialog(s.v, frame)
-    {
+    let Some(button) = visible_auto(s.v, frame) else {
         return Ok(None);
-    }
+    };
+    let image = button.state();
+    let Some(reader) = source else {
+        return Ok(image);
+    };
     // The zone digits can be obscured by effects. Check another HUD marker.
     if crate::zone::hud_zone(&crop(frame, crate::zone::HUD)).is_none()
         && !s.seen(frame, "launch/ingame_autoicon", (630,730,1420,1540), 0.85) {
@@ -106,8 +104,12 @@ fn field_auto(s: &Screen, frame: &Frame, source: &mut Option<crate::auto_ram::Re
     }
     if let Ok(Some(state)) = result {
         if started.elapsed() <= crate::auto_ram::HUD_MAX_AGE
-            && !auto_conflict(state, farm_auto(s.v, frame))
+            && !auto_conflict(state, image)
         {
+            // An ambiguous frame can contain a partially occluded green ring.
+            if matches!(state, AutoState::Off(_)) && image.is_none() {
+                return Ok(None);
+            }
             return Ok(Some(state));
         }
     }
@@ -149,13 +151,13 @@ pub fn run(
         None
     };
     s.v.require(&[
-        "launch/farm_auto_on",
-        "launch/farm_auto_off",
-        "launch/farm_field_on",
         "launch/farm_label",
         "launch/farm_field_label",
         "launch/ingame_menu",
-        "launch/farm_field_off",
+        "channel/connection_info_title",
+        "channel/channel_list_title",
+        "channel/zone_list_title",
+        "channel/zone_header",
     ])?;
     s.say("ฟาร์มแมพ -> เฝ้า AUTO และรีจอยเมื่อเกมหลุด");
     let mut map: Option<Frame> = None;

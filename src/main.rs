@@ -160,7 +160,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         let supply = action == "supply-inspect";
         let mut f = if supply { v.decode_image(path)? } else { read_png(path)? };
         let half = (f.width, f.height) == viewport::HALF;
-        if half || (matches!(action, "supply-inspect" | "gold-inspect" | "battle-inspect") && flag(args, "--half-ui")) {
+        if half || (matches!(action, "supply-inspect" | "gold-inspect" | "battle-inspect" | "auto-inspect") && flag(args, "--half-ui")) {
             if half && !supply {
                 f.bgr = viewport::expand(&v, &f.bgr, 3);
                 (f.width, f.height) = viewport::FULL;
@@ -227,6 +227,16 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         for file in args {
             let (frame, v) = read_shot(Path::new(file))?;
             println!("{file}: {}", daily::inspect(&v, &frame));
+        }
+        return Ok(());
+    }
+    if action == "auto-inspect" {
+        let mut files = args.iter().filter(|a| a.as_str() != "--half-ui").peekable();
+        ensure!(files.peek().is_some(), "ระบุภาพ Native PNG");
+        for file in files {
+            let (f, v) = read_shot(Path::new(file))?;
+            ensure!(game::landscape(&f), "รองรับภาพ 960×540 หรือ 1920×1080");
+            println!("{file}: {}", game::inspect_auto(v, &f));
         }
         return Ok(());
     }
@@ -415,7 +425,6 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
             "launch/now_loading_alt",
             "launch/now_loading_third",
             "launch/game_icon",
-            "launch/farm_auto_on",
             "supply/menux","exchange/icon","exchange/title","exchange/tab","exchange/select","exchange/submit","exchange/exit","exchange/mark","exchange/check",
             "supply/hp", "supply/mp", "supply/menu", "supply/shop", "supply/header",
             "supply/close", "supply/hp_tab","supply/mp_tab", "supply/hp_item","supply/mp_item",
@@ -425,12 +434,12 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
             "half/supply/mp_bottle","half/supply/mp_shaded","half/supply/mp_dark",
             "supply/input_1","supply/input_10","supply/input_100","supply/input_1000","supply/input_10000",
             "supply/key_start","supply/key","supply/pad","supply/empty","supply/cancel","supply/purchase",
-            "launch/farm_auto_off",
-            "launch/farm_field_on",
+            "half/launch/farm_sky_label",
+            "half/launch/farm_dark_label",
+            "half/launch/farm_field_label",
             "launch/farm_label",
             "launch/farm_field_label",
             "launch/ingame_menu",
-            "launch/farm_field_off",
             "template_1",
             "template_7",
             "template_8",

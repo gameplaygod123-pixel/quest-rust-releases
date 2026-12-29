@@ -79,6 +79,20 @@ impl ZoneShot<'_> {
     }
 }
 
+// The AUTO button and menu can remain visible through navigation panels.
+fn navigation_open(shot: ZoneShot<'_>, v: &Templates) -> bool {
+    shot.list(v) || shot.connection(v)
+        || shot.find(v, "channel/channel_list_title", (140, 250, 430, 1490), 0.88, true).is_some()
+}
+
+pub(crate) fn overlay(v: &Templates, f: &Frame) -> bool {
+    navigation_open(ZoneShot::Full(f), v)
+}
+
+pub(crate) fn overlay_raw(v: &Templates, raw: &[u8]) -> bool {
+    navigation_open(ZoneShot::Renderer(raw), v)
+}
+
 fn poll_zone<T>(
     s: &Screen,
     seconds: f64,
