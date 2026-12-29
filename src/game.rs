@@ -3,7 +3,7 @@ use crate::{
     mumu::{self, Device, Runtime},
     vision::*,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
     path::Path,
     thread,
@@ -39,9 +39,13 @@ pub fn event_popup_close(v: &Templates, f: &Frame) -> Option<Point> {
     check.then_some(close)
 }
 pub const PACKAGE: &str = "com.rgsonline.ghostsoulm";
+mod account_login;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum LoginStage {
+    AccountMethod,
+    RgsChoice,
+    RgsForm,
     Disconnected,
     DuplicateConnection,
     FieldServerUnavailable,
@@ -56,6 +60,9 @@ pub enum LoginStage {
 pub fn login_stage(v: &Templates, f: &Frame) -> Option<(LoginStage, Option<Point>)> {
     if !landscape(f) {
         return None;
+    }
+    if let Some(stage) = account_login::detect(v, f) {
+        return Some(stage);
     }
     let confirm = || {
         v.find(
@@ -308,7 +315,7 @@ impl Screen<'_> {
             match result {
                 Ok(true) => return Ok(true),
                 Ok(false) if stop_file.is_none() => anyhow::bail!("รีจอยไม่สำเร็จภายในเวลาที่กำหนด"),
-                Err(error) if stop_file.is_none() => return Err(error),
+                Err(error) if stop_file.is_none() || error.is::<account_login::NeedsAttention>() => return Err(error),
                 Ok(false) => self.say("รีจอย -> หมดเวลารอเซิร์ฟเวอร์"),
                 Err(error) => self.say(format!("รีจอย -> {error:#}")),
             }
@@ -397,6 +404,16 @@ impl Screen<'_> {
                 same_attempts += 1;
                 ensure!(same_attempts <= 5, "รีจอย -> หน้าจอ {stage:?} ยังไม่เปลี่ยน");
                 let delay = match stage {
+                    LoginStage::AccountMethod | LoginStage::RgsChoice | LoginStage::RgsForm => {
+                        account_login::handle(self, stop_file, stage, point)
+                            .context(account_login::NeedsAttention)?;
+                        if stage == LoginStage::RgsForm {
+                            // A server cooldown is independent of the normal loading timeout.
+                            deadline = Instant::now() + Duration::from_secs_f64(timeout);
+                            last_app_check = Instant::now();
+                        }
+                        continue;
+                    }
                     LoginStage::Disconnected => {
                         self.say("รีจอย -> ถูกตัดการเชื่อมต่อจากเซิร์ฟเวอร์ กดยืนยัน");
                         4.0

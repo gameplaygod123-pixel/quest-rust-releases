@@ -1,4 +1,5 @@
 //! Native MuMu 12 renderer and manager interfaces.
+pub(crate) mod login_focus;
 use crate::{frame::Frame, viewport, vision::Templates};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use libloading::os::windows::Library;
@@ -6,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
-    ffi::CString,
     fs,
     io::Read,
     os::windows::{ffi::OsStrExt, process::CommandExt},
@@ -834,14 +834,17 @@ impl Device {
         if text.is_empty() {
             return Ok(());
         }
-        let text = CString::new(text).context("text contains NUL")?;
-        let len = i32::try_from(text.as_bytes().len())?;
+        ensure!(!text.contains('\0'), "invalid input");
+        let len = i32::try_from(text.len())?;
         let mut s = self.locked()?;
-        self.connect_locked(&mut s)?;
-        ensure!(
-            unsafe { (self.runtime.sdk.input_text)(s.handle, len, text.as_ptr()) } == 0,
-            "native input text failed"
-        );
+        // Don't reopen a session after the caller has verified input focus.
+        ensure!(s.handle != 0, "MuMu session closed");
+        let mut buffer = String::with_capacity(text.len() + 1);
+        buffer.push_str(text);
+        buffer.push('\0');
+        let rc = unsafe { (self.runtime.sdk.input_text)(s.handle, len, buffer.as_ptr().cast()) };
+        crate::accounts::wipe(&mut buffer);
+        ensure!(rc == 0, "native input text failed");
         Ok(())
     }
 }

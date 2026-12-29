@@ -1,4 +1,6 @@
 //! Native egui dashboard. Each running emulator owns its own CLI worker.
+mod accounts_ui;
+
 use crate::{
     mumu::{self, InstanceInfo},
     update,
@@ -27,6 +29,7 @@ const PANEL: Color32 = Color32::from_rgb(26, 35, 49);
 const MAX_LOG: usize = 5000;
 const MAX_LOG_BYTES: usize = 1_000_000;
 const LOCAL: i32 = -1;
+const ACCOUNTS_TAB: usize = 3;
 
 struct Action {
     name: &'static str,
@@ -293,6 +296,7 @@ struct Dashboard {
     show_update: bool,
     closing: bool,
     tab: usize,
+    accounts: accounts_ui::AccountPage,
     money: BTreeMap<i32, u64>,
 }
 
@@ -323,6 +327,7 @@ impl Dashboard {
             show_update: false,
             closing: false,
             tab: 0,
+            accounts: accounts_ui::AccountPage::default(),
             money: BTreeMap::new(),
         };
         if let Ok(message) = std::fs::read_to_string(root.join(".update-status.txt")) {
@@ -580,7 +585,12 @@ impl Dashboard {
             });
         });
         ui.add_space(3.0);
-        ui.label(RichText::new("เลือกจอ แล้วกดงานที่ต้องการ แต่ละจอทำงานแยกกันได้").color(MUTED));
+        let hint = if self.tab == ACCOUNTS_TAB {
+            "เลือกจอในหน้าบัญชีเกมเพื่อบันทึกทีละจอ ช่องเลือกงานทางซ้ายไม่มีผลกับบัญชี"
+        } else {
+            "เลือกจอ แล้วกดงานที่ต้องการ แต่ละจอทำงานแยกกันได้"
+        };
+        ui.label(RichText::new(hint).color(MUTED));
     }
 
     fn device_list(&mut self, ui: &mut egui::Ui) {
@@ -729,11 +739,15 @@ impl Dashboard {
             })
             .count();
         ui.horizontal(|ui| {
-            ui.heading("สั่งงาน");
-            ui.label(
-                RichText::new(format!("เลือก {} จอ · พร้อม {ready}", self.selected.len()))
-                    .color(MUTED),
-            );
+            if self.tab == ACCOUNTS_TAB {
+                ui.heading("บัญชีสำหรับรีจอย");
+            } else {
+                ui.heading("สั่งงาน");
+                ui.label(
+                    RichText::new(format!("เลือก {} จอ · พร้อม {ready}", self.selected.len()))
+                        .color(MUTED),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
@@ -746,13 +760,23 @@ impl Dashboard {
                 }
             });
         });
-        ui.horizontal(|ui| {
-            for (i, label) in ["เควส", "ฟาร์ม / ต่อสู้", "ขาย / จัดการ"].iter().enumerate()
+        let previous_tab = self.tab;
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in ["เควส", "ฟาร์ม / ต่อสู้", "ขาย / จัดการ", "บัญชีเกม"].iter().enumerate()
             {
                 ui.selectable_value(&mut self.tab, i, *label);
             }
         });
         ui.add_space(8.0);
+        if self.tab == ACCOUNTS_TAB {
+            ui.add_enabled_ui(!self.installing && !self.closing, |ui| {
+                self.accounts.show(ui, &self.devices);
+            });
+            return;
+        }
+        if previous_tab == ACCOUNTS_TAB {
+            self.accounts = accounts_ui::AccountPage::default();
+        }
         let actions = [QUEST, FARM, MARKET][self.tab];
         let enabled = ready > 0 && !self.installing && !self.closing;
         for row in actions.chunks(2) {

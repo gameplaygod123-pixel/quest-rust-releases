@@ -1,3 +1,4 @@
+mod accounts;
 mod reader;
 mod battle;
 mod channel;
@@ -418,6 +419,15 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
             "launch/disconnect_confirm",
             "launch/duplicate_connection",
             "launch/field_server_unavailable",
+            "launch/account_method",
+            "launch/account_provider",
+            "launch/account_id_option",
+            "launch/account_rgs",
+            "launch/account_active",
+            "launch/account_submit",
+            "launch/account_email",
+            "launch/account_pass",
+            "launch/account_hidden",
             "launch/rejoin_press_start",
             "launch/announce_close",
             "launch/announce_today",
