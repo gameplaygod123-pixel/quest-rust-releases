@@ -12,6 +12,7 @@ mod supply;
 mod frame;
 mod game;
 mod gold;
+mod gold_test;
 mod gui;
 mod junk;
 mod market;
@@ -209,13 +210,17 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     }
     if action == "gold-inspect" {
         let original = flag(args, "--original");
+        let pass433 = flag(args, "--pass433");
         let mut tracker = gold::Tracker::default();
-        let mut files = args.iter().filter(|file| !matches!(file.as_str(), "--original" | "--half-ui")).peekable();
+        let mut test_tracker = gold_test::Tracker::default();
+        let mut files = args.iter().filter(|file| !matches!(file.as_str(), "--original" | "--half-ui" | "--pass433")).peekable();
         ensure!(files.peek().is_some(), "ระบุภาพ Native PNG");
         for file in files {
             let (f, v) = read_shot(Path::new(file))?;
             let result = if original {
                 gold::inspect_original(&v, &f)?
+            } else if pass433 {
+                gold_test::inspect(&v, &f, &mut test_tracker)?
             } else {
                 gold::inspect(&v, &f, &mut tracker)?
             };
@@ -549,6 +554,24 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
             ),
             "battle-probe" => battle::probe(root, &s, args),
             "gold" if flag(args,"--jump-test") => gold::test_jump(&s,flag(args,"--down"),flag(args,"--left")),
+            "gold" if flag(args, "--pass433") && !flag(args, "--original") => gold_test::run(
+                root,
+                &s,
+                flag(args, "--look"),
+                value(args, "--minutes")
+                    .map(str::parse::<f64>)
+                    .transpose()?
+                    .unwrap_or(30.0),
+                flag(args, "--bottom-test"),
+                flag(args, "--route-test"),
+                flag(args, "--preview-floor"),
+                false,
+                flag(args, "--in-dungeon"),
+                flag(args, "--single-entry"),
+                flag(args, "--combat-log"),
+                value(args, "--name-frame").map(Path::new),
+                value(args, "--stop-file").map(Path::new),
+            ),
             "gold" => gold::run(
                 root,
                 &s,

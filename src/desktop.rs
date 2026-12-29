@@ -37,6 +37,16 @@ struct Action {
     args: &'static [&'static str],
 }
 
+impl Action {
+    fn labels(&self) -> (&'static str, &'static str) {
+        if self.args.contains(&"--pass433") {
+            ("ดันทอง · Pass 4.3.3", self.name)
+        } else {
+            (self.name, "เริ่ม")
+        }
+    }
+}
+
 const QUEST: &[Action] = &[
     Action {
         name: "เดินเควสซ้ายจอ ไม่วาร์ป",
@@ -89,6 +99,11 @@ const FARM: &[Action] = &[
         name: "รีจอยเข้าเกม",
         detail: "กลับเข้าเกมหนึ่งครั้งจากหน้าหลุด",
         args: &["rejoin"],
+    },
+    Action {
+        name: "ทดสอบดันทอง",
+        detail: "ใช้สิทธิ์จอละ 1 รอบ • สูงสุด 9 นาที",
+        args: &["gold", "--pass433", "--single-entry", "--combat-log", "--minutes", "9"],
     },
 ];
 const MARKET: &[Action] = &[
@@ -788,13 +803,14 @@ impl Dashboard {
                         .inner_margin(egui::Margin::same(10))
                         .show(column, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.label(RichText::new(action.name).size(16.0).strong());
+                            let (title, caption) = action.labels();
+                            ui.label(RichText::new(title).size(16.0).strong());
                             ui.label(RichText::new(action.detail).size(13.0).color(MUTED));
                             ui.add_space(5.0);
                             if ui
                                 .add_enabled(
                                     enabled,
-                                    egui::Button::new(RichText::new("เริ่ม").strong())
+                                    egui::Button::new(RichText::new(caption).strong())
                                         .fill(Color32::from_rgb(39, 95, 78))
                                         .min_size(Vec2::new(ui.available_width(), 29.0)),
                                 )
@@ -1060,4 +1076,31 @@ pub fn run(root: &Path) -> Result<()> {
         }),
     )
     .map_err(|error| anyhow!("{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gold_test_is_opt_in_and_keeps_legacy_actions() {
+        let gold: Vec<_> = FARM.iter().filter(|a| a.args[0] == "gold").collect();
+        assert_eq!(gold.len(), 3);
+        assert_eq!(gold[0].args, ["gold"]);
+        assert_eq!(gold[1].args, ["gold", "--original"]);
+        for action in QUEST.iter().chain(FARM).chain(MARKET) {
+            if action.name != "ทดสอบดันทอง" {
+                assert_eq!(action.labels(), (action.name, "เริ่ม"));
+                assert!(!action.args.contains(&"--pass433"));
+            }
+        }
+        assert_eq!(gold[2].labels().1, "ทดสอบดันทอง");
+        let mut args: Vec<_> = gold[2].args[1..].iter().map(|s| s.to_string()).collect();
+        args.extend(["index:2".into(), "--stop-file".into(), "gold-stop.flag".into()]);
+        assert_eq!(crate::pos(&args), Some("index:2"));
+        assert_eq!(crate::value(&args, "--minutes"), Some("9"));
+        assert_eq!(crate::value(&args, "--stop-file"), Some("gold-stop.flag"));
+        assert!(crate::flag(&args, "--pass433") && crate::flag(&args, "--single-entry"));
+        assert!(!crate::flag(&args, "--original"));
+    }
 }
