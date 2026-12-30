@@ -12,6 +12,7 @@ mod supply;
 mod frame;
 mod game;
 mod gold;
+mod gold_chain;
 mod gold_test;
 mod gui;
 mod junk;
@@ -148,6 +149,9 @@ fn shot(root: &Path, s: &Screen, args: &[String]) -> Result<u64> {
 fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     let action = args.first().context("ระบุคำสั่ง")?.as_str();
     let args = &args[1..];
+    if action == "gold-chain" && !flag(args, "--list") {
+        gold_chain::check_args(args)?;
+    }
     if action == "crop-list" {
         return crop::list();
     }
@@ -368,30 +372,6 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
             "bag_junk/levels/lv70","bag_junk/ui/selected","bag_junk/ui/selected_crystal","bag_junk/ui/selected_sword",
             "bag_junk/ui/clear_items","bag_junk/ui/chest_active","bag_junk/ui/chest_inactive",
             "channel/channel_list_title",
-            "gold/map_name",
-            "gold/map_one",
-            "gold/map_two",
-            "gold/floor_anchor",
-            "gold/upper_ledge",
-            "gold/map_plus",
-            "gold/map_minus",
-            "gold/menu_dungeon",
-            "gold/dungeon_header",
-            "gold/revival_tab",
-            "gold/revival_heading",
-            "gold/enter",
-            "gold/floor_lock",
-            "gold/floor_free",
-            "gold/floor_label",
-            "gold/floor_border",
-            "gold/confirm_gold",
-            "gold/confirm_one",
-            "gold/confirm_two",
-            "gold/confirm_question",
-            "gold/confirm_title",
-            "gold/confirm_button",
-            "gold/inside_exit",
-            "gold/field_jump",
             "launch/press_start",
             "daily/menu_activity",
             "daily/activity_header",
@@ -460,6 +440,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
             "template_8",
             "template_9",
         ])?;
+        gold_chain::require_templates(&v)?;
         println!("Self-test OK");
         return Ok(());
     }
@@ -488,6 +469,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
         }
         return Ok(());
     }
+    ensure!(action != "gold-chain" || devices.len() == 1, "ดันทองต่อเนื่องต้องระบุจอเดียวต่องาน");
     let options = quest::Options {
         warp: flag(args, "--warp") || flag(args, "--warp-left-tracker"),
         left: flag(args, "--left-tracker") || flag(args, "--warp-left-tracker"),
@@ -553,6 +535,9 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
                 value(args, "--stop-file").map(Path::new),
             ),
             "battle-probe" => battle::probe(root, &s, args),
+            "gold-chain" => gold_chain::run(
+                root, &s, value(args, "--stop-file").map(Path::new), flag(args, "--resume-next"),
+            ),
             "gold" if flag(args,"--jump-test") => gold::test_jump(&s,flag(args,"--down"),flag(args,"--left")),
             "gold" if flag(args, "--pass433") && !flag(args, "--original") => gold_test::run(
                 root,
@@ -674,7 +659,7 @@ fn run_worker(root: &Path, args: &[String]) -> Result<()> {
     println!("----------- จบการทำงาน ({ok}/{count} เครื่อง) ------------");
     if action == "money" {
         println!("รวม {ok}/{count} เครื่อง : {} ทอง", game::fmt(sum))
-    } else if ["sell", "junk", "channel", "zone", "gold", "launch"].contains(&action)
+    } else if ["sell", "junk", "channel", "zone", "gold", "gold-chain", "launch"].contains(&action)
         && !flag(args, "--look")
     {
         println!("รวมทุกเครื่อง: {sum}")

@@ -2,6 +2,7 @@
 mod accounts_ui;
 
 use crate::{
+    gold_chain,
     mumu::{self, InstanceInfo},
     update,
 };
@@ -39,7 +40,9 @@ struct Action {
 
 impl Action {
     fn labels(&self) -> (&'static str, &'static str) {
-        if self.args.contains(&"--pass433") {
+        if self.args[0] == "gold-chain" {
+            ("กวาดล้างเปลวเพลิง → ดันทอง Pass 4.3.3", self.name)
+        } else if self.args.contains(&"--pass433") {
             ("ดันทอง · Pass 4.3.3", self.name)
         } else {
             (self.name, "เริ่ม")
@@ -84,6 +87,11 @@ const FARM: &[Action] = &[
         name: "ฟาร์มดันทอง",
         detail: "เลือกชั้นล่างสุดที่ปลดล็อกแยกตามจอ",
         args: &["gold"],
+    },
+    Action {
+        name: "ดันทองต่อเนื่อง",
+        detail: "ตรวจยา HP 100 / MP 500 ก่อนลงดัน → รับจดหมายส่วนตัว → ฝาก MAX → เปลี่ยนตัว",
+        args: &["gold-chain"],
     },
     Action {
         name: "ฟามดันทอง(ต้นฉบับ)",
@@ -177,6 +185,35 @@ struct LogLine {
     error: bool,
 }
 
+#[derive(Default)]
+struct GoldProgress(BTreeMap<i32, u64>);
+
+impl GoldProgress {
+    fn start(&mut self, index: i32, action: &str) {
+        if action == "gold-chain" {
+            self.0.insert(index, 0);
+        } else {
+            self.0.remove(&index);
+        }
+    }
+
+    // Absolute totals make repeated messages harmless. Keep the last value on
+    // finish, stop or error, independently of log rotation and device refresh.
+    fn accept(&mut self, index: i32, line: &str) -> bool {
+        let Some(count) = self.0.get_mut(&index) else {
+            return false;
+        };
+        let Some(total) = line
+            .strip_prefix(gold_chain::PROGRESS_PREFIX)
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        *count = (*count).max(total);
+        true
+    }
+}
+
 fn read_pipe<R: std::io::Read + Send + 'static>(
     stream: R,
     index: i32,
@@ -202,6 +239,13 @@ fn read_pipe<R: std::io::Read + Send + 'static>(
     })
 }
 
+fn uses_stop_file(action: &str) -> bool {
+    matches!(
+        action,
+        "quest" | "gold" | "gold-chain" | "battle" | "farm" | "rejoin" | "daily" | "junk"
+    )
+}
+
 fn launch_worker(
     root: PathBuf,
     index: i32,
@@ -220,13 +264,13 @@ fn launch_worker(
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if args[0] == "gold-chain" {
+                command.env(gold_chain::PROGRESS_ENV, "1");
+            }
             if index != LOCAL {
                 command.arg(format!("index:{index}"));
             }
-            let graceful = matches!(
-                args[0],
-                "quest" | "gold" | "battle" | "farm" | "rejoin" | "daily" | "junk"
-            );
+            let graceful = uses_stop_file(args[0]);
             let stop_file = root.join(format!(
                 "{}-stop-{}-{index}.flag",
                 args[0],
@@ -297,6 +341,7 @@ struct Dashboard {
     devices: Vec<InstanceInfo>,
     selected: BTreeSet<i32>,
     jobs: BTreeMap<i32, Job>,
+    gold_progress: GoldProgress,
     statuses: BTreeMap<i32, String>,
     logs: VecDeque<LogLine>,
     log_bytes: usize,
@@ -328,6 +373,7 @@ impl Dashboard {
             devices: vec![],
             selected: BTreeSet::new(),
             jobs: BTreeMap::new(),
+            gold_progress: GoldProgress::default(),
             statuses: BTreeMap::new(),
             logs: VecDeque::new(),
             log_bytes: 0,
@@ -412,6 +458,7 @@ impl Dashboard {
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
+        self.gold_progress.start(index, action.args[0]);
         self.log(index, format!("เริ่ม {}", action.name), false);
         self.jobs.insert(
             index,
@@ -501,6 +548,12 @@ impl Dashboard {
                     }
                 }
                 Event::Line(index, line, error) => {
+                    if !error
+                        && self.jobs.contains_key(&index)
+                        && self.gold_progress.accept(index, &line)
+                    {
+                        continue;
+                    }
                     if let Some((_, amount)) = line
                         .strip_prefix("รวม 1/1 เครื่อง")
                         .and_then(|s| s.split_once(':'))
@@ -679,6 +732,15 @@ impl Dashboard {
                                     RichText::new(if device.running { "●" } else { "○" })
                                         .color(if active { GREEN } else { MUTED }),
                                 );
+                                if let Some(count) = self.gold_progress.0.get(&device.index) {
+                                    ui.label(
+                                        RichText::new(format!("สำเร็จ {count} ตัว"))
+                                            .size(14.0)
+                                            .strong()
+                                            .color(GREEN),
+                                    )
+                                    .on_hover_text("ดันทองต่อเนื่อง • รับของและฝากเงินครบแล้ว");
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&device.name).size(13.0).color(MUTED),
@@ -794,6 +856,20 @@ impl Dashboard {
         }
         let actions = [QUEST, FARM, MARKET][self.tab];
         let enabled = ready > 0 && !self.installing && !self.closing;
+        // Leave the controls and log visible even at the minimum window height.
+        if actions.len() > 6 {
+            egui::ScrollArea::vertical()
+                .id_salt("farm-actions")
+                .max_height((ui.available_height() - 210.0).max(150.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.action_grid(ui, actions, enabled));
+        } else {
+            self.action_grid(ui, actions, enabled);
+        }
+        self.utility_buttons(ui, enabled);
+    }
+
+    fn action_grid(&mut self, ui: &mut egui::Ui, actions: &'static [Action], enabled: bool) {
         for row in actions.chunks(2) {
             ui.columns(2, |columns| {
                 for (column, action) in columns.iter_mut().zip(row.iter()) {
@@ -823,6 +899,9 @@ impl Dashboard {
             });
             ui.add_space(6.0);
         }
+    }
+
+    fn utility_buttons(&mut self, ui: &mut egui::Ui, enabled: bool) {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(enabled, egui::Button::new(NATIVE_CHECK.name))
@@ -1083,13 +1162,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gold_counts_are_absolute_and_independent_per_device() {
+        let mut progress = GoldProgress::default();
+        let marker = |count| format!("{}{count}", gold_chain::PROGRESS_PREFIX);
+        progress.start(8, "gold-chain");
+        progress.start(9, "gold-chain");
+        assert_eq!(progress.0[&8], 0);
+        assert!(!progress.accept(8, "ดันทองต่อเนื่อง -> เริ่มตัวละครลำดับที่ 1"));
+        assert!(!progress.accept(8, &format!("{}x", marker(5))));
+        assert!(!progress.accept(1, &marker(1)));
+        for (index, count) in [(8, 1), (9, 1), (8, 2), (8, 2), (8, 1)] {
+            assert!(progress.accept(index, &marker(count)));
+        }
+        assert_eq!(progress.0[&8], 2);
+        assert_eq!(progress.0[&9], 1);
+        progress.start(8, "gold-chain");
+        assert_eq!(progress.0[&8], 0);
+        progress.start(8, "farm");
+        assert!(!progress.accept(8, &marker(3)));
+        assert!(!progress.0.contains_key(&8));
+        assert_eq!(progress.0[&9], 1);
+    }
+
+    #[test]
     fn gold_test_is_opt_in_and_keeps_legacy_actions() {
         let gold: Vec<_> = FARM.iter().filter(|a| a.args[0] == "gold").collect();
         assert_eq!(gold.len(), 3);
         assert_eq!(gold[0].args, ["gold"]);
         assert_eq!(gold[1].args, ["gold", "--original"]);
         for action in QUEST.iter().chain(FARM).chain(MARKET) {
-            if action.name != "ทดสอบดันทอง" {
+            if action.name != "ทดสอบดันทอง" && action.name != "ดันทองต่อเนื่อง" {
                 assert_eq!(action.labels(), (action.name, "เริ่ม"));
                 assert!(!action.args.contains(&"--pass433"));
             }
@@ -1102,5 +1204,34 @@ mod tests {
         assert_eq!(crate::value(&args, "--stop-file"), Some("gold-stop.flag"));
         assert!(crate::flag(&args, "--pass433") && crate::flag(&args, "--single-entry"));
         assert!(!crate::flag(&args, "--original"));
+    }
+
+    #[test]
+    fn continuous_gold_has_its_own_worker_and_stop_file() {
+        let mut actions = FARM.iter().filter(|a| a.args[0] == "gold-chain");
+        let chain = actions.next().expect("continuous Gold Dungeon action");
+        assert!(actions.next().is_none());
+        assert_eq!(chain.labels().1, "ดันทองต่อเนื่อง");
+        assert_eq!(chain.args, ["gold-chain"]);
+        assert!(uses_stop_file(chain.args[0]));
+        let args = ["index:10", "--stop-file", "gold-chain-stop-123-10.flag"].map(String::from);
+        crate::gold_chain::check_args(&args).unwrap();
+        let resume = ["index:10", "--resume-next", "--stop-file", "chain.flag"].map(String::from);
+        crate::gold_chain::check_args(&resume).unwrap();
+        for extra in ["--look", "--dry", "--preview", "--stop-file", "index:9"] {
+            let unsupported = ["index:10", extra].map(String::from);
+            assert!(crate::gold_chain::check_args(&unsupported).is_err());
+        }
+        assert_eq!(crate::pos(&args), Some("index:10"));
+        assert_eq!(crate::value(&args, "--stop-file"), Some(args[2].as_str()));
+    }
+
+    #[test]
+    fn continuous_gold_does_not_default_to_every_device() {
+        let args = ["gold-chain", "--stop-file", "stop.flag"].map(String::from);
+        // Use a file as a root so even a broken guard cannot reach live devices.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let error = crate::run_worker(&root, &args).unwrap_err();
+        assert!(error.to_string().contains("ต้องระบุจอ"));
     }
 }
