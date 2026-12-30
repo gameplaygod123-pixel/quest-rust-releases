@@ -236,7 +236,7 @@ fn backup_target(
     if in_hud(player)
         || !(340..=1580).contains(&x)
         || !(312..=880).contains(&y)
-        || (pin.1 >= 65 && !(680..=850).contains(&y))
+        || (pin.1 >= 65 && !BOTTOM_PLATE_Y.contains(&y))
         || mobs
             .iter()
             .any(|&(mx, my)| x.abs_diff(mx) <= 40 && y.abs_diff(my) <= 38)
@@ -342,7 +342,7 @@ impl Track {
             };
             if let Some((score, (x, y))) = v.best(f, pair, area, true) {
                 let p = (x, y - 7);
-                if score >= 0.76 && !in_hud(p) && (pin.1 < 65 || (680..=850).contains(&p.1)) {
+                if score >= 0.76 && !in_hud(p) && (pin.1 < 65 || BOTTOM_PLATE_Y.contains(&p.1)) {
                     return Some(p);
                 }
             }

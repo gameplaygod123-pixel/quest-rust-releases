@@ -7,6 +7,8 @@ use std::{
 };
 
 mod native;
+mod dungeon;
+pub(crate) use dungeon::before_dungeon;
 
 const LIMIT: u32 = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,11 +51,46 @@ impl Item {
             && calc_button(v, f).is_some()
     }
     fn valid_quote(self, v: &Templates, f: &Frame) -> bool {
+        self.valid_quote_amount(v, f, self.amount())
+    }
+    // Only these item/quantity pairs can reach the keypad. The last
+    // prefix is checked both on the pad and on the closed purchase panel.
+    fn input_plan(self, amount: u32) -> Option<(&'static str, &'static [u32])> {
+        match (self, amount) {
+            (Self::Hp, 100) => Some(("gold_chain/hp_count", &[1, 10, 100])),
+            (Self::Mp, 500) => Some(("gold_chain/mp_count", &[5, 50, 500])),
+            (Self::Hp, 1_000) => Some(("supply/hp_count", &[1, 10, 100, 1_000])),
+            (Self::Mp, 10_000) => Some(("supply/mp_count", &[1, 10, 100, 1_000, 10_000])),
+            _ => None,
+        }
+    }
+    fn chain_price(self) -> &'static str {
+        match self {
+            Self::Hp => "gold_chain/hp_quote", // 54,500 gold
+            Self::Mp => "gold_chain/mp_quote", // 10,000 gold
+        }
+    }
+    fn valid_chain_price(self, v: &Templates, f: &Frame) -> bool {
+        let key = self.chain_price();
+        let Some(price) = v.get(key) else {
+            return false;
+        };
+        // The shared coin emblem alone makes the two strips score 0.956
+        // against each other. Require the complete numeral string as well.
+        v.find(f, key, (785, 882, 628, 1178), 0.96, false).is_some()
+            && v.best(f, &crop(price, (6, 74, 220, 409)), (790, 879, 850, 1063), false)
+                .is_some_and(|(score, _)| score >= 0.985)
+    }
+    fn valid_quote_amount(self, v: &Templates, f: &Frame, amount: u32) -> bool {
+        let Some((count, _)) = self.input_plan(amount) else {
+            return false;
+        };
         quantity_clear(f)
             && self.panel(v, f)
-            && v.find(f, &self.key("count"), (684, 758, 869, 1077), 0.988, false)
+            && v.find(f, count, (684, 758, 869, 1077), 0.988, false)
                 .is_some()
-            && entered(v, f) == Some(self.amount())
+            && entered(v, f) == Some(amount)
+            && (amount == self.amount() || self.valid_chain_price(v, f))
             && v.find(f, "supply/purchase", (891, 994, 975, 1301), 0.97, false)
                 .is_some()
             && v.find(f, "supply/cancel", (894, 995, 617, 947), 0.95, false)
@@ -211,7 +248,7 @@ fn entered(v: &Templates, f: &Frame) -> Option<u32> {
     if !landscape(f) {
         return None;
     }
-    [1, 10, 100, 1000, 10000].into_iter().find(|n| {
+    let mut matches = [1, 10, 100, 1_000, 10_000, 5, 50, 500].into_iter().filter(|n| {
         v.find(
             f,
             &format!("supply/input_{n}"),
@@ -219,8 +256,10 @@ fn entered(v: &Templates, f: &Frame) -> Option<u32> {
             0.985,
             false,
         )
-        .is_some()
-    })
+        .is_some_and(|(x, _)| x.abs_diff(960) <= 4)
+    });
+    let value = matches.next()?;
+    matches.next().is_none().then_some(value)
 }
 // A combat-power toast crosses the quantity box. Its dark strip may
 // leave the digit shape readable, so also check the two blank margins.
@@ -261,7 +300,7 @@ fn wait_amount(
             return Some(f.clone());
         }
         let matches = if final_panel {
-            item.valid_quote(s.v, f)
+            item.valid_quote_amount(s.v, f, expected)
         } else {
             digit_ready(s.v, f, item, expected)
         };
@@ -277,7 +316,7 @@ fn wait_amount(
             return None;
         }
         // The keypad is visible before MuMu accepts the first digit.
-        // Require a stable empty pad before entering the first 1.
+        // Require a stable empty pad before entering the first digit.
         if (expected == 0 || final_panel)
             && first.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(480)
         {
@@ -289,24 +328,28 @@ fn wait_amount(
     result.with_context(|| format!("เติมยา -> ยังยืนยัน {} {expected} ชิ้นไม่ได้ใน 8 วินาที", item.name()))
 }
 
-fn input_amount(s: &Screen, stop: Option<&Path>, item: Item, calc: Point) -> Result<Frame> {
+fn input_amount(
+    s: &Screen,
+    stop: Option<&Path>,
+    item: Item,
+    calc: Point,
+    amount: u32,
+) -> Result<Frame> {
+    let (_, prefixes) = item.input_plan(amount).context("จำนวนยาไม่ตรงกับชนิดยา")?;
     // Advance only after the exact previous prefix has appeared.
-    let mut current = 0;
-    loop {
-        wait_amount(s, stop, item, current, false)?;
-        if current == item.amount() {
-            break;
-        }
-        let (digit, next) = if current == 0 {
-            ((1445, 420), 1)
-        } else {
-            ((1610, 910), current * 10)
+    wait_amount(s, stop, item, 0, false)?;
+    for &prefix in prefixes {
+        let digit = match prefix % 10 {
+            1 => (1445, 420),
+            5 => (1610, 582),
+            0 => (1610, 910),
+            _ => bail!("ไม่รองรับจำนวนยานี้"),
         };
         touch(s, digit, stop)?;
-        current = next;
+        wait_amount(s, stop, item, prefix, false)?;
     }
     touch(s, calc, stop)?;
-    wait_amount(s, stop, item, item.amount(), true)
+    wait_amount(s, stop, item, amount, true)
 }
 
 pub fn potion_dialog(v: &Templates, f: &Frame) -> bool {
@@ -369,6 +412,18 @@ fn selected_tab(v: &Templates, f: &Frame, item: Item) -> bool {
 }
 
 fn list(s: &Screen, stop: Option<&Path>, item: Item) -> Result<Frame> {
+    list_amount(s, stop, item, item.amount())
+}
+
+fn list_amount(s: &Screen, stop: Option<&Path>, item: Item, amount: u32) -> Result<Frame> {
+    let (count, prefixes) = item.input_plan(amount).context("จำนวนยาไม่ตรงกับชนิดยา")?;
+    s.v.require(&[count])?;
+    if amount != item.amount() {
+        s.v.require(&[item.chain_price()])?;
+    }
+    for prefix in prefixes {
+        s.v.require(&[&format!("supply/input_{prefix}")])?;
+    }
     // The field AUTO may appear before the menu finishes fading in.
     let r = crate::exchange::GENERAL_SHOP;
     let start = see(s, stop, |f| {
@@ -411,11 +466,11 @@ fn list(s: &Screen, stop: Option<&Path>, item: Item) -> Result<Frame> {
     let f = see(s, stop, |f| item.panel(s.v, f)).context("ตรวจชื่อและคุณสมบัติยาไม่ผ่าน")?;
     let calc = calc_button(s.v, &f).context("ไม่พบเครื่องคิดเลข")?;
     touch(s, calc, stop)?;
-    let f = input_amount(s, stop, item, calc)?;
+    let f = input_amount(s, stop, item, calc, amount)?;
     s.say(format!(
         "เติมยา -> ตรวจ {} {} ชิ้น ตรงกัน 2 ภาพ",
         item.name(),
-        item.amount()
+        amount
     ));
     Ok(f)
 }
@@ -856,6 +911,94 @@ impl Refill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn potion_input_plans_are_item_specific() {
+        for item in ITEMS {
+            for amount in [0, 1, 5, 10, 50, 100, 500, 501, 1_000, 5_000, 10_000] {
+                let plan = item.input_plan(amount);
+                let allowed = amount == item.amount()
+                    || matches!((item, amount), (Item::Hp, 100) | (Item::Mp, 500));
+                assert_eq!(plan.is_some(), allowed, "{item:?} {amount}");
+                if let Some((_, prefixes)) = plan {
+                    let mut entered = 0;
+                    for &prefix in prefixes {
+                        assert!(matches!(prefix % 10, 0 | 1 | 5));
+                        entered = entered * 10 + prefix % 10;
+                        assert_eq!(entered, prefix);
+                    }
+                    assert_eq!(entered, amount);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn potion_quantities_must_be_complete_and_centered() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let mut f = Frame {
+            width: 1920,
+            height: 1080,
+            bgr: vec![219; 1920 * 1080 * 3],
+        };
+        for n in [1, 10, 100, 1_000, 10_000, 5, 50, 500] {
+            let t = v.get(&format!("supply/input_{n}")).context("missing input")?;
+            for (y, row) in t.bgr.chunks_exact(140 * 3).enumerate() {
+                let i = ((695 + y) * 1920 + 890) * 3;
+                f.bgr[i..i + row.len()].copy_from_slice(row);
+            }
+            assert_eq!(entered(&v, &f), Some(n));
+            if n == 100 || n == 500 {
+                // Removing the last zero does not move the remaining digits
+                // to the centre, so it must not authorize another key.
+                for y in 695..744 {
+                    f.bgr[(y * 1920 + 972) * 3..(y * 1920 + 1030) * 3].fill(219);
+                }
+                assert_eq!(entered(&v, &f), None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "local screen 9 potion captures"]
+    fn replay_gold_chain_potion_quotes() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let read = |key: &str| read_png(&root.join(format!("shots/gold-chain-9/{key}.png")));
+        for (item, amount, keys, quote) in [
+            (Item::Hp, 100, ["08-hp-pad", "09-hp1", "10-hp10", "11-hp100"], "12-hp-count"),
+            (Item::Mp, 500, ["16-mp-pad", "17-mp5", "18-mp50", "19-mp500"], "20-mp-count"),
+        ] {
+            let (_, prefixes) = item.input_plan(amount).unwrap();
+            let other = if item == Item::Hp { Item::Mp } else { Item::Hp };
+            let expected = std::iter::once(0).chain(prefixes.iter().copied());
+            for (file, n) in keys.into_iter().zip(expected) {
+                let f = read(file)?;
+                assert!(digit_ready(&v, &f, item, n), "{file}");
+                assert!(!digit_ready(&v, &f, other, n));
+                assert!(!item.valid_quote_amount(&v, &f, amount));
+            }
+            let mut f = read(quote)?;
+            assert!(item.valid_quote_amount(&v, &f, amount), "{quote}");
+            assert!(!item.valid_quote(&v, &f));
+            assert!(!other.valid_quote_amount(&v, &f, amount));
+            for y in 802..868 {
+                f.bgr[(y * 1920 + 872) * 3..(y * 1920 + 903) * 3].fill(219);
+            }
+            assert!(!item.valid_quote_amount(&v, &f, amount), "clipped price {quote}");
+            let price = v.get(other.chain_price()).context("missing price")?;
+            for (y, row) in price.bgr.chunks_exact(price.width as usize * 3).enumerate() {
+                let i = ((795 + y) * 1920 + 642) * 3;
+                f.bgr[i..i + row.len()].copy_from_slice(row);
+            }
+            assert!(!item.valid_quote_amount(&v, &f, amount), "wrong price {quote}");
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "read-only MuMu 0 HUD sample, no taps or purchases"]

@@ -174,15 +174,22 @@ fn dungeon_cleared(frame: &Frame) -> bool {
 const MAP_TOGGLE: Region = (120, 166, 1556, 1600);
 fn expanded(v: &Templates, f: &Frame) -> bool {
     let white = |r| pixels(f, r).filter(|p| p.iter().all(|&c| c > 215)).count();
-    if v.find(f, "gold/map_minus", MAP_TOGGLE, 0.90, true)
-        .is_some()
+    let minus = v.get("gold/map_minus").and_then(|t| v.best(f, t, MAP_TOGGLE, true));
+    if minus.is_some_and(|(score, _)| score >= 0.90)
         || (white((139, 143, 1558, 1587)) > 65 && white((129, 138, 1566, 1577)) < 18)
     {
         return true;
     }
-    // Bright scenery behind the toggle can mask its outline mid-jump.
-    // Require the lower part of the expanded map as independent evidence.
-    if white((138, 144, 1558, 1587)) < 40
+    // The dimmed 960x540 toggle can lose all white pixels. Require a pin
+    // and independent lower-map evidence before accepting a weaker minus.
+    let dim_minus = || {
+        v.half_ui()
+            && minus.is_some_and(|(score, (x, y))| {
+                score >= 0.88 && (x - 1572).abs() <= 3 && (y - 140).abs() <= 3
+            })
+            && yellow_stem(f, true, true).is_some()
+    };
+    if (white((138, 144, 1558, 1587)) < 40 && !dim_minus())
         || v.find(f, "gold/map_plus", MAP_TOGGLE, 0.80, true).is_some()
         || !on_gold_map(v, f)
     {
@@ -1253,6 +1260,10 @@ pub struct Tracker {
     finisher: finisher::Guard,
 }
 
+// On 960x540 the bottom floor nameplate can reach y=853..854 in
+// normalized coordinates. The chat overlay starts at y=862.
+const BOTTOM_PLATE_Y: std::ops::Range<i32> = 680..862;
+
 impl Tracker {
     // Called only after locating the player and checking the expanded map.
     // The fallback never overrides a reachable enemy with a real red bar.
@@ -1272,7 +1283,7 @@ impl Tracker {
     fn update(&mut self, v: &Templates, frame: &Frame, obs: &mut Observation) -> Result<bool> {
         // A bad seed can stick to the stationary HUD while the pin moves.
         let plausible = |p: Point| !in_hud(p)
-            && (!v.half_ui() || !matches!(obs.marker, Some((_, 65..))) || (680..=850).contains(&p.1));
+            && (!v.half_ui() || !matches!(obs.marker, Some((_, 65..))) || BOTTOM_PLATE_Y.contains(&p.1));
         obs.player = obs.player.filter(|&p| plausible(p));
         let hint = self.last.map(|(x, y)| {
             let delta = self.marker.zip(obs.marker).map_or(0, |(a, b)| b.0 - a.0);
@@ -2267,6 +2278,10 @@ pub fn test_jump(s: &Screen, down: bool, left: bool) -> Result<u64> {
     bail!("ยังไม่ถึงจุดโดด")
 }
 
+pub(super) fn inside_dungeon(v: &Templates, f: &Frame) -> bool {
+    on_gold_map(v, f) && gold_field(v, f)
+}
+
 pub fn run(
     root: &Path,
     s: &Screen,
@@ -2905,6 +2920,48 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "local screen 8 captures"]
+    fn replay_dimmed_gold_map() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        for (name, pin) in [
+            ("04-second-fight", (150, -74)),
+            ("05-minimap", (150, -74)),
+            ("06-minimap", (141, -76)),
+        ] {
+            let mut f = v.decode_image(&root.join(format!("shots/gold-chain-8/{name}.png")))?;
+            assert!(expanded(&v, &f), "{name}");
+            assert_eq!(map_pin(&v, &f), Some(pin), "{name}");
+            // Keep the same minus and pin but remove the lower map.
+            for y in 246..360 {
+                f.bgr[(y * 1920 + 1556) * 3..(y * 1920 + 1906) * 3].fill(0);
+            }
+            assert!(!expanded(&v, &f), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bottom_name_just_above_chat_is_still_trackable() -> Result<()> {
+        let mut v = Templates::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("templates"))?;
+        v.prepare_half_ui();
+        let f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920*1080*3] };
+        for (p, valid) in [
+            ((952,853),true), ((827,854),true), ((827,862),false),
+            ((827,679),false), ((1470,854),false),
+        ] {
+            let mut obs = Observation {
+                player: Some(p), marker: Some((143,72)), mobs: vec![], cleared: false,
+            };
+            Tracker::default().update(&v,&f,&mut obs)?;
+            assert_eq!(obs.player, valid.then_some(p));
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the local MuMu capture archive"]
     fn archived_short_solo_name_under_map_and_effects() -> Result<()> {
