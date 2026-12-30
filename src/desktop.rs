@@ -186,30 +186,66 @@ struct LogLine {
 }
 
 #[derive(Default)]
-struct GoldProgress(BTreeMap<i32, u64>);
+struct GoldProgress {
+    counts: BTreeMap<i32, u64>,
+    skipped: BTreeSet<i32>,
+    interrupted: BTreeMap<i32, u64>,
+}
 
 impl GoldProgress {
     fn start(&mut self, index: i32, action: &str) {
+        self.skipped.remove(&index);
         if action == "gold-chain" {
-            self.0.insert(index, 0);
+            // A group retry can include a finished device still on the roster.
+            // Preserve its count until the worker confirms a new run.
+            self.counts.entry(index).or_insert(0);
         } else {
-            self.0.remove(&index);
+            self.counts.remove(&index);
+            self.interrupted.remove(&index);
+        }
+    }
+
+    fn finish(&mut self, index: i32, success: bool, stopped: bool) {
+        if self.skipped.contains(&index) {
+            return;
+        }
+        if success && !stopped {
+            self.interrupted.remove(&index);
+        } else if let Some(&total) = self.counts.get(&index) {
+            self.interrupted.insert(index, total);
         }
     }
 
     // Absolute totals make repeated messages harmless. Keep the last value on
     // finish, stop or error, independently of log rotation and device refresh.
     fn accept(&mut self, index: i32, line: &str) -> bool {
-        let Some(count) = self.0.get_mut(&index) else {
+        let Some(count) = self.counts.get_mut(&index) else {
             return false;
         };
+        if line == gold_chain::RESUMING {
+            *count = self.interrupted.get(&index).copied().unwrap_or(0);
+            return true;
+        }
+        if line == gold_chain::AT_ROSTER {
+            self.skipped.insert(index);
+            if *count == 0 {
+                self.counts.remove(&index);
+            }
+            return true;
+        }
         let Some(total) = line
             .strip_prefix(gold_chain::PROGRESS_PREFIX)
             .and_then(|s| s.parse::<u64>().ok())
         else {
             return false;
         };
-        *count = (*count).max(total);
+        if total == 0 {
+            self.interrupted.remove(&index);
+            *count = 0;
+        } else {
+            let base = self.interrupted.get(&index).copied().unwrap_or(0);
+            *count = (*count).max(base.saturating_add(total));
+        }
         true
     }
 }
@@ -569,6 +605,7 @@ impl Dashboard {
                     self.log(index, line, error);
                 }
                 Event::Finished(index, success, stopped) => {
+                    self.gold_progress.finish(index, success, stopped);
                     let label = self
                         .jobs
                         .remove(&index)
@@ -576,6 +613,8 @@ impl Dashboard {
                         .unwrap_or_default();
                     let status = if stopped {
                         "หยุดแล้ว"
+                    } else if success && self.gold_progress.skipped.contains(&index) {
+                        "ข้าม • อยู่หน้าเลือกตัวละคร"
                     } else if success {
                         "เสร็จแล้ว"
                     } else {
@@ -732,7 +771,7 @@ impl Dashboard {
                                     RichText::new(if device.running { "●" } else { "○" })
                                         .color(if active { GREEN } else { MUTED }),
                                 );
-                                if let Some(count) = self.gold_progress.0.get(&device.index) {
+                                if let Some(count) = self.gold_progress.counts.get(&device.index) {
                                     ui.label(
                                         RichText::new(format!("สำเร็จ {count} ตัว"))
                                             .size(14.0)
@@ -1162,26 +1201,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resumed_dungeon_keeps_only_the_interrupted_run() {
+        let mut p = GoldProgress::default();
+        let marker = |count| format!("{}{count}", gold_chain::PROGRESS_PREFIX);
+        p.start(5, "gold-chain");
+        p.accept(5, &marker(4));
+        p.finish(5, false, false);
+        p.start(5, "gold-chain");
+        assert!(p.accept(5, gold_chain::RESUMING));
+        assert_eq!(p.counts[&5], 4);
+        p.accept(5, &marker(1));
+        p.accept(5, &marker(1));
+        assert_eq!(p.counts[&5], 5);
+        p.finish(5, true, true);
+        p.start(5, "gold-chain");
+        p.accept(5, &marker(0));
+        p.accept(5, &marker(1));
+        assert_eq!(p.counts[&5], 1);
+        p.finish(5, true, false);
+        p.start(5, "gold-chain");
+        p.accept(5, gold_chain::RESUMING);
+        assert_eq!(p.counts[&5], 0);
+    }
+
+    #[test]
     fn gold_counts_are_absolute_and_independent_per_device() {
         let mut progress = GoldProgress::default();
         let marker = |count| format!("{}{count}", gold_chain::PROGRESS_PREFIX);
         progress.start(8, "gold-chain");
         progress.start(9, "gold-chain");
-        assert_eq!(progress.0[&8], 0);
+        assert_eq!(progress.counts[&8], 0);
         assert!(!progress.accept(8, "ดันทองต่อเนื่อง -> เริ่มตัวละครลำดับที่ 1"));
         assert!(!progress.accept(8, &format!("{}x", marker(5))));
         assert!(!progress.accept(1, &marker(1)));
         for (index, count) in [(8, 1), (9, 1), (8, 2), (8, 2), (8, 1)] {
             assert!(progress.accept(index, &marker(count)));
         }
-        assert_eq!(progress.0[&8], 2);
-        assert_eq!(progress.0[&9], 1);
+        assert_eq!(progress.counts[&8], 2);
+        assert_eq!(progress.counts[&9], 1);
         progress.start(8, "gold-chain");
-        assert_eq!(progress.0[&8], 0);
+        assert!(progress.accept(8, gold_chain::AT_ROSTER));
+        assert_eq!(progress.counts[&8], 2);
+        assert!(progress.skipped.contains(&8));
+        progress.start(8, "gold-chain");
+        assert!(!progress.skipped.contains(&8));
+        assert!(progress.accept(8, &marker(0)));
+        assert_eq!(progress.counts[&8], 0);
         progress.start(8, "farm");
         assert!(!progress.accept(8, &marker(3)));
-        assert!(!progress.0.contains_key(&8));
-        assert_eq!(progress.0[&9], 1);
+        assert!(!progress.counts.contains_key(&8));
+        assert_eq!(progress.counts[&9], 1);
+        progress.start(7, "gold-chain");
+        assert!(progress.accept(7, gold_chain::AT_ROSTER));
+        assert!(!progress.counts.contains_key(&7));
     }
 
     #[test]

@@ -12,7 +12,7 @@ fn exit_prompt(v: &Templates, f: &Frame) -> Option<Point> {
     )
 }
 
-fn play(v: &Templates, f: &Frame) -> Option<Point> {
+pub(super) fn play(v: &Templates, f: &Frame) -> Option<Point> {
     v.find(
         f,
         "gold_chain/roster_play",

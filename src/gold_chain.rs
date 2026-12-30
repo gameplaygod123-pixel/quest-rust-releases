@@ -14,6 +14,8 @@ mod vault;
 // Only dashboard workers emit machine-readable progress alongside the Thai log.
 pub(super) const PROGRESS_ENV: &str = "QUEST_RUST_GOLD_CHAIN_PROGRESS";
 pub(super) const PROGRESS_PREFIX: &str = "@quest-rust/gold-chain/completed=";
+pub(super) const AT_ROSTER: &str = "@quest-rust/gold-chain/at-roster";
+pub(super) const RESUMING: &str = "@quest-rust/gold-chain/resuming";
 
 // This worker deposits the entire balance. Never ignore a request for a
 // preview, or infer a device from the set of running emulators.
@@ -172,6 +174,22 @@ fn menu_visible(v: &Templates, f: &Frame) -> bool {
         && hit(v, f, "menu_exit", (980, 1080, 1810, 1920)).is_some()
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum StartPage {
+    Roster,
+    Menu(Point),
+}
+
+fn start_page(v: &Templates, f: &Frame) -> Option<StartPage> {
+    if roster::play(v, f).is_some() {
+        return Some(StartPage::Roster);
+    }
+    if menu_visible(v, f) && hit(v, f, "menu_vault", (800, 926, 1550, 1690)).is_some() {
+        return hit(v, f, "menu_close", (0, 86, 1820, 1920)).map(StartPage::Menu);
+    }
+    None
+}
+
 impl Flow<'_, '_> {
     fn check(&self) -> Result<()> {
         ensure!(!stopped(self.stop), "หยุดดันทองต่อเนื่อง");
@@ -246,16 +264,24 @@ impl Flow<'_, '_> {
         fire::sweep(self.s, self.stop)
     }
 
-    fn dungeon(&self, root: &Path) -> Result<()> {
+    fn dungeon(&self, root: &Path, report_start: bool) -> Result<()> {
         if crate::gold_test::inside_dungeon(self.s.v, &self.s.ensure_landscape()?) {
             self.until(
                 5,
                 "ยืนยันสนามดันทอง",
                 |v, f| crate::gold_test::inside_dungeon(v, f).then_some(()),
             )?;
+            if report_start {
+                println!("{RESUMING}");
+            }
             self.s.say("ดันทองต่อเนื่อง -> อยู่ในดันทองแล้ว ทำรอบเดิมต่อ");
         } else {
             self.field()?;
+            // Starting in the field is a new run. Resuming a confirmed
+            // dungeon must keep characters finished before the interruption.
+            if report_start {
+                println!("{PROGRESS_PREFIX}0");
+            }
             crate::supply::before_dungeon(root, self.s, self.stop)?;
             self.check()?;
             self.fire_sweep()?;
@@ -272,6 +298,7 @@ impl Flow<'_, '_> {
 }
 
 pub fn run(root: &Path, s: &Screen, stop: Option<&Path>, resume_next: bool) -> Result<u64> {
+    let _guard = crate::farm::lock_device(root, s.device.info.index)?;
     require_templates(s.v)?;
     let flow = Flow { s, stop };
     let mut roster = roster::Roster::default();
@@ -284,11 +311,26 @@ pub fn run(root: &Path, s: &Screen, stop: Option<&Path>, resume_next: bool) -> R
                 s.say("ดันทองต่อเนื่อง -> ไม่พบตัวละครถัดไป");
                 return Ok(());
             }
+        } else if let Some(page) = start_page(s.v, &s.ensure_landscape()?) {
+            wait(0.25);
+            flow.check()?;
+            if start_page(s.v, &s.ensure_landscape()?) == Some(page) {
+                match page {
+                    StartPage::Roster => {
+                        if report_progress {
+                            println!("{AT_ROSTER}");
+                        }
+                        s.say("ดันทองต่อเนื่อง -> ข้ามจอที่อยู่หน้าเลือกตัวละคร เข้าเกมก่อนเริ่มรอบใหม่");
+                        return Ok(());
+                    }
+                    StartPage::Menu(close) => flow.tap("ปิดเมนูที่ค้างก่อนตรวจยา", close)?,
+                }
+            }
         }
         loop {
             flow.check()?;
             s.say(format!("ดันทองต่อเนื่อง -> เริ่มตัวละครลำดับที่ {}", completed + 1));
-            flow.dungeon(root)?;
+            flow.dungeon(root, report_progress && completed == 0)?;
             mail::collect(&flow)?;
             vault::deposit(&flow)?;
             completed += 1;
@@ -319,4 +361,44 @@ pub fn run(root: &Path, s: &Screen, stop: Option<&Path>, resume_next: bool) -> R
         return Err(err.context(format!("ดันทองต่อเนื่อง หยุดหลังทำครบ {completed} ตัวละคร")));
     }
     Ok(completed)
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn one_farm_or_chain_worker_per_screen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("quest-lock-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let first = crate::farm::lock_device(&dir, 5)?;
+        assert!(crate::farm::lock_device(&dir, 5).is_err());
+        drop(crate::farm::lock_device(&dir, 3)?);
+        drop(first);
+        drop(crate::farm::lock_device(&dir, 5)?);
+        for index in [3, 5] {
+            std::fs::remove_file(dir.join(format!("farm-{index}.lock")))?;
+        }
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "local captures from paused and completed screens"]
+    fn replay_chain_start_pages() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let read = |name: &str| v.decode_image(&root.join(format!("shots/diag-1145/{name}.png")));
+        for name in ["error2", "live2", "error7", "live7", "live4", "live6"] {
+            assert_eq!(start_page(&v, &read(name)?), Some(StartPage::Roster), "{name}");
+        }
+        for name in ["error3", "live3"] {
+            assert!(matches!(start_page(&v, &read(name)?), Some(StartPage::Menu(_))));
+        }
+        for name in ["live5", "live8", "now1"] {
+            assert_eq!(start_page(&v, &read(name)?), None, "{name}");
+        }
+        Ok(())
+    }
 }
