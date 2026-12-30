@@ -415,6 +415,18 @@ fn list(s: &Screen, stop: Option<&Path>, item: Item) -> Result<Frame> {
     list_amount(s, stop, item, item.amount())
 }
 
+fn general_shop_button(v: &Templates, f: &Frame) -> Option<Point> {
+    let area = crate::exchange::GENERAL_SHOP;
+    v.find(f, "supply/shop", area, 0.92, false).or_else(|| {
+        // The 960x540 shop label is translucent. Only ignore the scenery's
+        // tint when the open menu's close icon independently matches.
+        if !v.half_ui() || !v.contains(f, "supply/menu_open", (0, 84, 1824, 1918), 0.95) {
+            return None;
+        }
+        v.find(f, "supply/shop", area, 0.93, true)
+    })
+}
+
 fn list_amount(s: &Screen, stop: Option<&Path>, item: Item, amount: u32) -> Result<Frame> {
     let (count, prefixes) = item.input_plan(amount).context("จำนวนยาไม่ตรงกับชนิดยา")?;
     s.v.require(&[count])?;
@@ -425,28 +437,24 @@ fn list_amount(s: &Screen, stop: Option<&Path>, item: Item, amount: u32) -> Resu
         s.v.require(&[&format!("supply/input_{prefix}")])?;
     }
     // The field AUTO may appear before the menu finishes fading in.
-    let r = crate::exchange::GENERAL_SHOP;
     let start = see(s, stop, |f| {
         landscape(f)
             && (s.in_field(f) || farm_auto(s.v, f).is_some()
                 || s.seen(f, "supply/menu_open", (0, 84, 1824, 1918), 0.92))
-            && (s.seen(f, "supply/shop", r, 0.92)
+            && (general_shop_button(s.v, f).is_some()
                 || s.seen(f, "supply/menu", (0, 84, 1824, 1918), 0.92))
     })
     .context("ยังไม่เห็นเมนูสนาม")?;
-    if !s.seen(&start, "supply/shop", r, 0.92) {
+    if general_shop_button(s.v, &start).is_none() {
         let menu = s
             .find(&start, "supply/menu", (0, 84, 1824, 1918), 0.92)
             .context("ไม่พบเมนูสามขีด")?;
         touch(s, menu, stop)?;
     }
-    let f = see(s, stop, |f| s.seen(f, "supply/shop", r, 0.92))?;
-    touch(
-        s,
-        s.find(&f, "supply/shop", r, 0.92)
-            .context("ไม่พบร้านค้าทั่วไป")?,
-        stop,
-    )?;
+    let f = see(s, stop, |f| general_shop_button(s.v, f).is_some())
+        .context("เติมยา -> ไม่พบปุ่มร้านค้าทั่วไปหลังเปิดเมนูสามขีด")?;
+    let button = general_shop_button(s.v, &f).context("ไม่พบปุ่มร้านค้าทั่วไป")?;
+    touch(s, button, stop)?;
     see(s, stop, |f| shop(s.v, f)).context("ตรวจหน้าร้านค้าทั่วไปไม่ผ่าน")?;
     let tab = match item {
         Item::Hp => (360, 170),
@@ -911,6 +919,56 @@ impl Refill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tinted_shop_label_requires_an_open_menu() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let mut f = Frame {
+            width: 1920,
+            height: 1080,
+            bgr: vec![0; 1920 * 1080 * 3],
+        };
+        let stamp = |f: &mut Frame, t: &Frame, x: usize, y: usize| {
+            for (dy, row) in t.bgr.chunks_exact(t.width as usize * 3).enumerate() {
+                let i = ((y + dy) * 1920 + x) * 3;
+                f.bgr[i..i + row.len()].copy_from_slice(row);
+            }
+        };
+        let mut label = v.get("supply/shop").context("missing shop label")?.clone();
+        let close = v.get("supply/menu_open").context("missing menu close icon")?;
+        stamp(&mut f, &label, 1462, 411);
+        assert_eq!(general_shop_button(&v, &f), Some((1502, 428)));
+        // Tint the backdrop while keeping the lettering intact.
+        for pixel in label.bgr.chunks_exact_mut(3) {
+            pixel.swap(1, 2);
+        }
+        stamp(&mut f, &label, 1462, 411);
+        assert_eq!(general_shop_button(&v, &f), None);
+        stamp(&mut f, close, 1845, 8);
+        assert_eq!(general_shop_button(&v, &f), Some((1502, 428)));
+        label.bgr.fill(0);
+        stamp(&mut f, &label, 1462, 411);
+        assert_eq!(general_shop_button(&v, &f), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "local screen 3 menu captures"]
+    fn replay_tinted_shop_menu() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        for name in ["error3", "live3"] {
+            let mut f = read_png(&root.join(format!("shots/diag-1145/{name}.png")))?;
+            assert!(!v.contains(&f, "supply/shop", crate::exchange::GENERAL_SHOP, 0.92));
+            assert_eq!(general_shop_button(&v, &f), Some((1502, 428)), "{name}");
+            f.bgr[..84 * 1920 * 3].fill(0);
+            assert_eq!(general_shop_button(&v, &f), None, "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn potion_input_plans_are_item_specific() {

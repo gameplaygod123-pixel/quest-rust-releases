@@ -669,6 +669,57 @@ fn small_plate(v: &Templates, f: &Frame, previous: Option<Point>, marks: &[Point
         let (px,py) = previous.unwrap_or((960,650));
         (x-px).abs() + (y-py).abs()
     }).or_else(|| plain_name(f, &neutral, marks))
+        .or_else(|| {
+            let p = short_bottom_name(f, &neutral, &blobs, marks)?;
+            (on_gold_map(v, f) && expanded(v, f)
+                && matches!(map_pin(v, f), Some((_, 65..=78)))).then_some(p)
+        })
+}
+
+// At 540p the letters just above the chat can be only four native pixels
+// tall. Keep the normal nine-row minimum elsewhere. A shorter label needs
+// its own dark plate and an aligned green title on a separate dark strip.
+fn short_bottom_name(f: &Frame, neutral: &[u8], blobs: &[Blob], marks: &[Point]) -> Option<Point> {
+    let mut found = None;
+    for b in blobs {
+        let x = b.x + b.w / 2;
+        let y = b.y + b.h;
+        if b.h != 8 || !(48..=88).contains(&b.w) || !(480..1440).contains(&x)
+            || !BOTTOM_PLATE_Y.contains(&y) || in_hud((x, y))
+            || marks.iter().any(|&(mx, my)| (mx + 50 - x).abs() <= 65 && (my + 22 - y).abs() <= 22)
+            || enemy_bar(f, (x, y), 10)
+            || dark_ratio(f, (b.y - 4, b.y, b.x, b.x + b.w)) < 0.85
+            || dark_ratio(f, (y, y + 4, b.x, b.x + b.w)) < 0.80
+        {
+            continue;
+        }
+        let dense = (b.y..y).filter(|&r| {
+            let mid = r as usize * f.width as usize + x as usize;
+            let ink = |s: &[u8]| s.iter().filter(|&&c| c != 0).count();
+            ink(&neutral[mid - 32..mid]) >= 12 && ink(&neutral[mid..mid + 32]) >= 12
+        }).count();
+        if dense < 7 || (y..y + 10).any(|r| {
+            pixels(f, (r, r + 1, x - 35, x + 35)).filter(|p| health_pixel(p)).count() >= 8
+        }) {
+            continue;
+        }
+        let title = (b.y - 24..b.y - 9).filter(|&r| {
+            let mut green = [0, 0];
+            let mut dark = 0;
+            for (i, p) in pixels(f, (r, r + 1, x - 60, x + 60)).enumerate() {
+                if p[1] >= 60 && p[1].saturating_sub(p[2]) >= 12 && p[1].saturating_sub(p[0]) >= 22 {
+                    green[usize::from(i >= 60)] += 1;
+                }
+                dark += usize::from(p.iter().all(|&c| c < 132));
+            }
+            dark >= 60 && green[0] >= 10 && green[1] >= 10
+        }).count();
+        if title >= 7 {
+            if found.is_some() { return None; }
+            found = Some((x, y));
+        }
+    }
+    found
 }
 
 // An untitled character can have just one white line. Nearby effects often
@@ -1953,6 +2004,19 @@ fn attack(s: &Screen, skill: &mut usize) -> Result<()> {
     Ok(())
 }
 
+// A character already at the jump point cannot get a fresh view by walking
+// toward it. On the two continuous floors, take one short step inward.
+fn name_rescan_step(pin: Point, already_moved: bool) -> Option<i32> {
+    let x = f64::from(pin.0);
+    if already_moved || !footing::fast_lane(pin)
+        || !matches!(floor_band(pin.1), 0 | 2)
+        || (x - nearest_jump(x)).abs() > JUMP_TOLERANCE
+    {
+        return None;
+    }
+    Some(if pin.0 < 175 { 8 } else { -8 })
+}
+
 fn nearest_jump(position: f64) -> f64 {
     if (position - JUMP_POINTS[0]).abs() <= (position - JUMP_POINTS[1]).abs() {
         JUMP_POINTS[0]
@@ -2381,6 +2445,7 @@ pub fn run(
     let mut jumps = JumpCheck::default();
     let mut lost = 0;
     let mut missing_frames = 0;
+    let mut moved_for_name = false;
     let mut last_status = Instant::now() - Duration::from_secs(5);
     while Instant::now() < deadline {
         if stop_file.is_some_and(Path::exists) {
@@ -2687,8 +2752,7 @@ pub fn run(
             jumps.launch_pin = None;
             if missing_frames == 30 {
                 // The map is still usable even if an effect obscures the name.
-                // Walk only to the nearest known launch point on this ledge;
-                // rescan after moving rather than jumping on a guessed position.
+                // Rescan after moving. Never infer a jump or a clear from a missing name.
                 if let Some((x, _)) = obs.marker.filter(|_| expanded(s.v, &frame)) {
                     let target = nearest_jump(f64::from(x));
                     if (f64::from(x) - target).abs() > JUMP_TOLERANCE {
@@ -2700,6 +2764,20 @@ pub fn run(
                         missing_frames = 0;
                         wait(0.35);
                         continue;
+                    }
+                    if obs.marker == Some(pin) && s.v.half_ui() {
+                        if let Some(dx) = name_rescan_step(pin, moved_for_name) {
+                            let delta = edges.update(terrain::Ground::default(), pin).delta(dx);
+                            if delta != 0 {
+                                s.say(format!("ดันทอง -> ขยับเข้ากลาง {delta:+} เพื่ออ่านป้ายตัวละครใหม่"));
+                                combat::walk_delta(s, delta)?;
+                                moved_for_name = true;
+                                tracker = Tracker::default();
+                                missing_frames = 0;
+                                wait(0.35);
+                                continue;
+                            }
+                        }
                     }
                 }
                 if last_status.elapsed() >= Duration::from_secs(10) {
@@ -2717,6 +2795,7 @@ pub fn run(
             continue;
         };
         missing_frames = 0;
+        moved_for_name = false;
         let scan_floor = stationary.is_none() && (edges.needs_scan(pin) || climb.active());
         let ground = if scan_floor {
             terrain::assess(&frame, (mx, my))
@@ -2922,6 +3001,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn name_rescan_stays_on_the_continuous_floor_and_never_repeats_blindly() {
+        assert_eq!(name_rescan_step((141, 71), false), Some(8));
+        assert_eq!(name_rescan_step((212, -13), false), Some(-8));
+        assert_eq!(name_rescan_step((212, -13), true), None);
+        for p in [(141, 40), (141, -75), (141, -108), (243, 71), (88, 0)] {
+            assert_eq!(name_rescan_step(p, false), None);
+        }
+    }
+
+    #[test]
     #[ignore = "local screen 8 captures"]
     fn replay_dimmed_gold_map() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2940,6 +3029,58 @@ mod tests {
                 f.bgr[(y * 1920 + 1556) * 3..(y * 1920 + 1906) * 3].fill(0);
             }
             assert!(!expanded(&v, &f), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_bottom_name_needs_one_backed_title_and_no_enemy_bar() {
+        let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        let mut neutral = vec![0; 1920 * 1080];
+        let b = Blob { x: 791, y: 843, w: 61, h: 8, area: 473.0 };
+        for y in 843..851 {
+            neutral[y * 1920 + 791..y * 1920 + 852].fill(255);
+        }
+        let read = |f: &Frame| short_bottom_name(f, &neutral, &[b], &[]);
+        assert_eq!(read(&f), None);
+        for y in 822..831 {
+            for x in 763..879 {
+                if x % 6 < 4 {
+                    let i = (y * 1920 + x) * 3;
+                    f.bgr[i..i + 3].copy_from_slice(&[42, 110, 78]);
+                }
+            }
+        }
+        assert_eq!(read(&f), Some((821, 851)));
+        assert_eq!(short_bottom_name(&f, &neutral, &[b], &[(771, 829)]), None);
+        for y in 855..858 {
+            for x in 766..880 {
+                f.bgr[(y * 1920 + x) * 3 + 2] = 245;
+            }
+        }
+        assert_eq!(read(&f), None);
+        for y in 851..858 {
+            f.bgr[(y * 1920 + 766) * 3..(y * 1920 + 880) * 3].fill(220);
+        }
+        assert_eq!(read(&f), None);
+    }
+
+    #[test]
+    #[ignore = "local screen 5 dungeon captures"]
+    fn replay_short_bottom_name() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let mut tracker = Tracker::default();
+        for file in ["live5", "now5", "check5"] {
+            let f = v.decode_image(&root.join(format!("shots/diag-1145/{file}.png")))?;
+            let mut obs = observe(&v, &f, tracker.last)?;
+            assert_eq!(obs.marker, Some((141, 71)), "{file}");
+            assert_eq!(obs.player, Some((821, 851)), "{file}");
+            let raw = obs.player;
+            tracker.update(&v, &f, &mut obs)?;
+            assert_eq!(tracker.map.read(&v, &f, None, (141, 71), &obs, raw),
+                pin_track::Read::Direct((821, 851)), "{file}");
         }
         Ok(())
     }

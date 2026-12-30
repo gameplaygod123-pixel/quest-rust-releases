@@ -119,6 +119,21 @@ fn field_auto(s: &Screen, frame: &Frame, source: &mut Option<crate::auto_ram::Re
     Ok(None)
 }
 
+// A CLI worker and a dashboard worker can target the same screen. Hold this
+// handle for the entire run, including character selection and the shop.
+pub(crate) fn lock_device(root: &Path, index: i32) -> Result<std::fs::File> {
+    let farm_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(format!("farm-{index}.lock")))?;
+    farm_lock.try_lock().map_err(|e| anyhow::anyhow!(
+        "จอ {index} มีงานฟาร์มแมพหรือดันทองต่อเนื่องอยู่แล้ว งดสั่งซ้ำ ({e})"
+    ))?;
+    Ok(farm_lock)
+}
+
 pub fn run(
     root: &Path,
     resume: bool,
@@ -127,17 +142,7 @@ pub fn run(
     ram_auto: bool,
     stop_file: Option<&Path>,
 ) -> Result<u64> {
-    // The dashboard and the command-line launcher can run independently.
-    // Only one of them may toggle AUTO for this device at a time.
-    let farm_lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join(format!("farm-{}.lock", s.device.info.index)))?;
-    farm_lock.try_lock().map_err(|e| anyhow::anyhow!(
-        "จอนี้มีงานฟาร์มอยู่แล้ว กรุณาหยุดงานเดิมก่อน ({e})"
-    ))?;
+    let _guard = lock_device(root, s.device.info.index)?;
     let mut reader = if ram_auto {
         s.say("ฟาร์มแมพ -> ตรวจ AUTO จาก RAM รอบแรกพร้อมกันได้สูงสุด 2 จอ");
         match crate::auto_ram::Reader::start(root, s.device.info.index) {
