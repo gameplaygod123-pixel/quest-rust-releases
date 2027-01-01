@@ -72,6 +72,40 @@ fn increased(item: Item, before: u32, after: u32) -> bool {
     before < qty && (before + qty - 4..=before + qty).contains(&after)
 }
 
+// The three stable reads can arrive after AUTO has already consumed part
+// of a refill. Sufficient stock permits continuing without a second order,
+// but is not proof that a particular transaction succeeded.
+#[derive(Debug, PartialEq, Eq)]
+enum Receipt {
+    Confirmed,
+    Stocked,
+}
+
+fn receipt(item: Item, old: u32, now: u32) -> Option<Receipt> {
+    if increased(item, old, now) {
+        Some(Receipt::Confirmed)
+    } else if old < batch(item) && now >= batch(item) {
+        Some(Receipt::Stocked)
+    } else {
+        None
+    }
+}
+
+fn finish_receipt(path: &Path, state: Receipt, item: Item, old: u32, now: u32) -> Result<String> {
+    let name = item.name();
+    match state {
+        Receipt::Confirmed => {
+            fs::remove_file(path)?;
+            Ok(format!("ดันทองต่อเนื่อง -> ยืนยัน {name} เพิ่มจาก {old} เป็น {now} งดซื้อซ้ำ"))
+        }
+        Receipt::Stocked => {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+            fs::rename(path, path.with_extension(format!("stocked-{stamp}")))?;
+            Ok(format!("ดันทองต่อเนื่อง -> {name} เหลือ {now} เพียงพอ ตรวจแล้ว 3 ภาพ เก็บรายการเดิมที่ยังไม่ยืนยันและไปต่อโดยไม่ซื้อซ้ำ"))
+        }
+    }
+}
+
 fn purchase(
     root: &Path,
     s: &Screen,
@@ -94,17 +128,12 @@ fn purchase(
             .trim()
             .parse::<u32>()
             .context("ตรวจรายการเติมยาดันทองค้างไม่ได้")?;
-        ensure!(
-            increased(item, old, before),
-            "มีรายการซื้อ {} ค้างอยู่ งดซื้อซ้ำ ตรวจสอบ {}",
-            item.name(),
-            path.display()
-        );
-        fs::remove_file(&path)?;
-        s.say(format!(
-            "ดันทองต่อเนื่อง -> ยืนยันยอด {} หลังซื้อรอบก่อนแล้ว งดซื้อซ้ำ",
-            item.name()
-        ));
+        let state = receipt(item, old, before).with_context(|| format!(
+            "มีรายการซื้อ {} ค้างอยู่ ยอด {before} ยังไม่พอ งดซื้อซ้ำ ตรวจสอบ {}",
+            item.name(), path.display()
+        ))?;
+        check(stop)?;
+        s.say(finish_receipt(&path, state, item, old, before)?);
         return Ok(counts);
     }
     let Some(qty) = needed(item, before) else {
@@ -142,13 +171,9 @@ fn purchase(
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(12) {
         let after = read_field(s, stop, 12)?;
-        if increased(item, before, after[index]) {
-            fs::remove_file(&path)?;
-            s.say(format!(
-                "ดันทองต่อเนื่อง -> ยืนยัน {} เพิ่มจาก {before} เป็น {}",
-                item.name(),
-                after[index]
-            ));
+        if let Some(state) = receipt(item, before, after[index]) {
+            check(stop)?;
+            s.say(finish_receipt(&path, state, item, before, after[index])?);
             return Ok(after);
         }
         wait(0.35);
@@ -196,6 +221,31 @@ mod tests {
         assert_eq!(ITEMS.map(Item::amount), [1000, 10000]);
         assert_eq!(LIMIT, 200);
     }
+    #[test]
+    fn consumed_refill_with_sufficient_stock_does_not_trigger_a_second_order() -> Result<()> {
+        let [hp, mp] = stable([[Some(144), Some(3871)]; 3]).unwrap();
+        assert_eq!(receipt(Item::Hp, 72, hp), Some(Receipt::Stocked));
+        assert_eq!(receipt(Item::Hp, 72, 172), Some(Receipt::Confirmed));
+        assert_eq!(receipt(Item::Hp, 72, 99), None);
+        assert_eq!(receipt(Item::Hp, 72, 72), None);
+        assert_eq!(receipt(Item::Hp, 102, hp), None);
+        assert_eq!(receipt(Item::Mp, 100, 499), None);
+        assert_eq!(receipt(Item::Mp, 100, 536), Some(Receipt::Stocked));
+        assert_eq!(needed(Item::Hp, hp), None);
+        assert_eq!(needed(Item::Mp, mp), None);
+        let dir = std::env::temp_dir().join(format!("quest-dungeon-stock-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("gold_chain_7_HP.pending");
+        fs::write(&path, "72\n")?;
+        finish_receipt(&path, receipt(Item::Hp, 72, hp).unwrap(), Item::Hp, 72, hp)?;
+        assert!(!path.exists());
+        let archived = fs::read_dir(&dir)?.next().unwrap()?.path();
+        assert_eq!(fs::read_to_string(&archived)?, "72\n");
+        fs::remove_file(archived)?;
+        fs::remove_dir(&dir)?;
+        Ok(())
+    }
+
     #[test]
     fn reject_obscured_or_conflicting_stock_and_wrong_receipts() {
         let f = [Some(147), Some(1627)];

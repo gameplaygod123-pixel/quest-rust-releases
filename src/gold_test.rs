@@ -39,6 +39,7 @@ const EMPTY_LIMIT: u32 = 40; // Legacy hunter only.
 // The jump pads are too close together to see both ends of the bottom floor.
 const BOTTOM_SWEEP: [f64; 2] = [98., 253.];
 const JUMP_SETTLE: f64 = 1.2;
+const UPPER_WAIT: Duration = Duration::from_secs(12);
 
 const HUD: &[Region] = &[
     (0, 200, 0, 560),
@@ -367,11 +368,60 @@ fn thin_top_stem(f: &Frame) -> Option<Point> {
     found
 }
 
-// Only a previously locked summit pin permits the narrow-stem fallback
+// At the inner edge of a split ledge its colour can show through two rows
+// of the pin. Require two unbroken neighbouring columns, a narrow solid core
+// and one unambiguous location. Only use this on the expanded half-size UI.
+fn split_stem(f: &Frame) -> Option<Point> {
+    if (f.width, f.height) != crate::viewport::FULL || f.bgr.len() != 1920 * 1080 * 3 {
+        return None;
+    }
+    let yellow = |x: i32, y: i32, tinted: bool| {
+        let i = (y * 1920 + x) as usize * 3;
+        let c = &f.bgr[i..i + 3];
+        let (blue, spread) = if tinted { (100, 50) } else { (85, 36) };
+        c[0] < blue && c[1] >= 182 && c[2] >= 210 && c[2].abs_diff(c[1]) < spread
+    };
+    let mut found: Option<Point> = None;
+    for dx in (120..=166).chain(187..=233) {
+        let x = MAP_EXPANDED.2 + dx;
+        for y in 232..=268 {
+            if !(y - 10..=y + 5).all(|r| yellow(x, r, true) && yellow(x + 1, r, true)) {
+                continue;
+            }
+            // A vertical edge of a broad yellow patch can also fill the window.
+            if (y - 5..=y + 5).filter(|&r| yellow(x - 3, r, true) || yellow(x + 3, r, true)).count() > 3 {
+                continue;
+            }
+            let mut solid = 0;
+            let mut total = 0;
+            for r in y - 5..=y + 5 {
+                for col in x - 2..=x + 2 {
+                    solid += i32::from(yellow(col, r, false));
+                    total += i32::from(yellow(col, r, true));
+                }
+            }
+            if solid < 29 || !(32..=43).contains(&total) {
+                continue;
+            }
+            let p = (dx, y - MAP_EXPANDED.0 - 63);
+            if found.is_some_and(|q| q.0.abs_diff(p.0) > 2 || q.1.abs_diff(p.1) > 3) {
+                return None;
+            }
+            found = Some(p);
+        }
+    }
+    found
+}
+
+// Only a previously locked upper pin permits its narrow-stem fallback
 // when querying footing or a proposed landing.
 fn locked_stem(f: &Frame, pin: Point, half_ui: bool) -> Option<Point> {
     yellow_stem(f, true, half_ui).or_else(|| {
-        if half_ui && floor_band(pin.1) == 5 { thin_top_stem(f) } else { None }
+        match (half_ui, floor_band(pin.1)) {
+            (true, 5) => thin_top_stem(f),
+            (true, 4) => split_stem(f),
+            _ => None,
+        }
     })
 }
 
@@ -380,12 +430,14 @@ fn map_pin(v: &Templates, frame: &Frame) -> Option<Point> {
     let best = yellow_stem(frame, large, v.half_ui());
     if large {
         if best.is_none() && v.half_ui() {
-            let (x,y) = thin_top_stem(frame)?;
-            let (upper,(_,uy)) = v.best(frame, v.get("gold/upper_ledge")?, (208,283,1625,1840), true)?;
-            let (floor,(_,fy)) = v.best(frame, v.get("gold/floor_anchor")?, (129,350,1625,1840), true)?;
-            let h = y+96-uy;
-            return (upper >= 0.86 && floor >= 0.84 && (fy-uy-84).abs() <= 4
-                && (-115..=-99).contains(&h)).then_some((x,h));
+            let (upper, (_, uy)) = v.best(frame, v.get("gold/upper_ledge")?, (208,283,1625,1840), true)?;
+            let (floor, (_, fy)) = v.best(frame, v.get("gold/floor_anchor")?, (129,350,1625,1840), true)?;
+            if upper < 0.86 || floor < 0.84 || (fy - uy - 84).abs() > 4 {
+                return None;
+            }
+            let normalize = |(x, y): Point| (x, y + 96 - uy);
+            return thin_top_stem(frame).map(normalize).filter(|p| (-115..=-99).contains(&p.1))
+                .or_else(|| split_stem(frame).map(normalize).filter(|p| (-86..=-70).contains(&p.1)));
         }
         let (x, y) = best?;
         if let Some((_, ledge)) = v
@@ -1490,6 +1542,8 @@ struct Survey {
     // A cleared summit without a victory can mean a missed enemy below
     // the split platforms. Do not bounce back up at the floor 4 pads.
     search_lower: bool,
+    upper_empty: Option<Instant>,
+    bottom_sample: Option<(Point, u8)>,
     // Only both ends of a completed sweep can enter this cache.
     cleared: [bool; 6],
     pending_walk: Option<(Point, f64)>,
@@ -1506,6 +1560,51 @@ enum Route {
     Jump(bool),
 }
 impl Survey {
+    // Only verified upper platforms can start the timer. It is independent
+    // of reaching both sweep endpoints, which can be blocked by an edge.
+    fn upper_timeout(&mut self, pin: Point, empty: bool, now: Instant) -> bool {
+        if self.search_lower || floor_band(pin.1) < 4 || !empty {
+            self.upper_empty = None;
+            return false;
+        }
+        let since = *self.upper_empty.get_or_insert(now);
+        if now.duration_since(since) < UPPER_WAIT {
+            return false;
+        }
+        self.descend();
+        true
+    }
+
+    fn descend(&mut self) {
+        *self = Self { search_lower: true, ..Self::default() };
+    }
+
+    fn missed_jump(&mut self) {
+        *self = Self {
+            search_lower: self.search_lower,
+            return_from: self.return_from,
+            ..Self::default()
+        };
+    }
+
+    // A natural drop or a temporarily obscured landing can bypass JumpCheck.
+    // Require four steady floor-one observations before resuming the sweep.
+    fn bottom_recovered(&mut self, p: Point) -> bool {
+        if !self.search_lower || floor_band(p.1) != 0 {
+            self.bottom_sample = None;
+            return false;
+        }
+        let (first, count) = self.bottom_sample
+            .filter(|(q, _)| q.1.abs_diff(p.1) <= 3 && q.0.abs_diff(p.0) <= 4)
+            .unwrap_or((p, 0));
+        self.bottom_sample = Some((first, count + 1));
+        if count + 1 < 4 {
+            return false;
+        }
+        self.landed(p);
+        true
+    }
+
     // Only the next ledge matters. A monster two floors higher must not
     // send us back across the gap we just cleared.
     fn aim_above(&mut self, pin: Point, (px, py): Point, mobs: &[Point]) {
@@ -1619,8 +1718,7 @@ impl Survey {
         let band = floor_band(p.1);
         // The caller still checks all visible enemies, a fresh clear window,
         // footing and landing on each floor. Do not mark skipped floors clear.
-        if self.search_lower && (2..=4).contains(&band) {
-            self.cross_to = None;
+        if self.search_lower && band > 0 {
             return Route::Jump(false);
         }
         // No upper target, empty frame or planned crossing may bypass a sweep.
@@ -1634,13 +1732,9 @@ impl Survey {
         self.cleared[band] = true;
         if band == 5 || self.return_from == Some(band) {
             if band == 5 {
-                // Reaching an empty summit without a victory signal means
-                // there may be a missed monster. Don't bounce on stale data.
-                // Preserve the summit sweep until both launch checks have
-                // completed. Otherwise the next tick would walk away again.
-                self.cleared = [false; 6];
-                self.seen[..5].fill([false; 2]);
-                self.search_lower = true;
+                // The next tick must continue down even if the first one
+                // only moved to the launch pad.
+                self.descend();
             }
             self.cross_to = None;
             return Route::Jump(false);
@@ -1672,11 +1766,9 @@ impl Survey {
     }
     fn landed(&mut self, pin: Point) {
         let band = floor_band(pin.1);
-        if self.search_lower && band <= 1 {
-            self.search_lower = false;
-            self.cross_to = None;
-            self.seen[1] = [false; 2];
-            self.cleared[1] = false;
+        if self.search_lower && band == 0 {
+            *self = Self::default();
+            return;
         }
         self.recheck = None;
         self.pending_walk = None;
@@ -2497,7 +2589,7 @@ pub fn run(
     if original_mode {
         s.say("ดันทองต้นฉบับ -> ใช้การล่าแบบ hunter.py | กระโดดคู่ 400 ms");
     } else {
-        s.say("ดันทอง -> Route Pass 4.3.3 ตรวจป้ายกิลด์เมื่อชื่อถูกบัง และกลับตรวจชั้น 2 ถ้าค้นยอดครบแล้วยังไม่ชนะ");
+        s.say("ดันทอง -> Route Pass 4.3.3 ตรวจป้ายกิลด์เมื่อชื่อถูกบัง และกลับชั้น 1 ถ้าไม่พบมอนบนยอด");
     }
     let deadline = Instant::now() + Duration::from_secs_f64(minutes * 60.0);
     let mut skill = 0;
@@ -2577,6 +2669,8 @@ pub fn run(
         let field = gold && hud;
         let hp = hp_ratio(s.v, &frame);
         if !field || hp < 0.025 {
+            survey.upper_empty = None;
+            survey.bottom_sample = None;
             edges = footing::EdgeMemory::default();
             climb = recovery::Recovery::default();
             survey.pending_walk = None;
@@ -2625,6 +2719,8 @@ pub fn run(
             continue;
         }
         if !expanded(s.v, &frame) {
+            survey.upper_empty = None;
+            survey.bottom_sample = None;
             tracker.finisher.interrupt();
             tracker.map = pin_track::Track::default();
             edges = footing::EdgeMemory::default();
@@ -2713,6 +2809,9 @@ pub fn run(
                     if survey.cleared[floor_band(pin.1)] {
                         s.say(format!("ดันทอง -> กลับชั้นที่ตรวจครบแล้ว {pin:?} ตรวจมอนก่อนผ่าน"));
                     }
+                    if survey.search_lower && floor_band(pin.1) == 0 {
+                        s.say("ดันทอง -> ลงถึงชั้น 1 แล้ว เริ่มค้นมอนใหม่ทั้งซ้ายและขวา");
+                    }
                     survey.landed(pin);
                 } else {
                     climb = recovery::Recovery::default();
@@ -2727,11 +2826,11 @@ pub fn run(
                 let Some(pin) = obs.marker else {
                     // No movement until the map marker is visible again.
                     jumps = JumpCheck::default();
-                    survey = Survey { return_from: survey.return_from, ..Survey::default() };
+                    survey.missed_jump();
                     wait(0.5);
                     continue;
                 };
-                survey = Survey { return_from: survey.return_from, ..Survey::default() };
+                survey.missed_jump();
                 jumps = JumpCheck::default();
                 s.say(format!("ดันทอง -> โดดพลาด 3 ครั้ง เดินตรวจมอนใหม่ทั้งสองฝั่งจาก {pin:?}"));
             }
@@ -2741,6 +2840,8 @@ pub fn run(
         let pin = match lock.read(&obs, s.v, &frame) {
             combat::Location::Locked(pin) => pin,
             unavailable => {
+                survey.upper_empty = None;
+                survey.bottom_sample = None;
                 tracker.map = pin_track::Track::default();
                 if combat_log && clear.frames > 0 && survey.cross_to.is_some() {
                     s.say(format!("ดันทอง -> เริ่มตรวจทางข้ามใหม่ หมุดไม่ชัด หลัง {} ภาพ", clear.frames));
@@ -2774,8 +2875,34 @@ pub fn run(
                 continue;
             }
         };
+        if !route_test && survey.upper_timeout(pin, obs.mobs.is_empty(), Instant::now()) {
+            s.say(format!("ดันทอง -> ไม่พบมอนชั้นบน {} วินาที ลงไปเริ่มค้นใหม่จากชั้น 1", UPPER_WAIT.as_secs()));
+            jumps = JumpCheck::default();
+            clear = ClearWindow::default();
+            fight = combat::Fight::default();
+            waiting_since = None;
+            edges = footing::EdgeMemory::default();
+        }
+        if survey.search_lower {
+            // Planned downward movement must not trigger the fall recovery.
+            climb = recovery::Recovery::default();
+            if survey.bottom_recovered(pin) {
+                s.say("ดันทอง -> ยืนยันชั้น 1 แล้ว เริ่มค้นมอนใหม่ทั้งสองฝั่ง");
+                jumps = JumpCheck::default();
+                clear = ClearWindow::default();
+                tracker = Tracker::default();
+                edges = footing::EdgeMemory::default();
+                continue;
+            }
+            if floor_band(pin.1) == 0 {
+                wait(0.12);
+                continue;
+            }
+        }
         let climbing = climb.active();
-        climb.observe(pin);
+        if !survey.search_lower {
+            climb.observe(pin);
+        }
         if !climbing && climb.active() {
             s.say(format!("ดันทอง -> ตรวจพบการตกที่ {pin:?} คำนวณทางกลับจากจุดลงจริง"));
             survey.pending_walk = None;
@@ -2819,6 +2946,21 @@ pub fn run(
             missing_frames = (missing_frames + 1).min(30);
             clear = ClearWindow::default();
             fight = combat::Fight::default();
+            // An obscured name never proves a floor clear. During an already
+            // authorized descent only, the locked pin can guide us to the
+            // down pad. Keep JumpCheck's repeated observations and gap guard.
+            if survey.search_lower && obs.mobs.is_empty() && floor_band(pin.1) > 0 {
+                let ground = raw_player.map(|a| terrain::assess(&frame, a)).unwrap_or_default();
+                let limits = edges.update(ground, pin)
+                    .with_span(pin, footing::top_span(&frame, pin, s.v.half_ui()));
+                if stopped(stop_file) { return Ok(0); }
+                jumps.attempt(s, pin, false, limits, &frame)?;
+                if jumps.pending.is_some() {
+                    climb.planned_jump(false);
+                    s.say(format!("ดันทอง -> ป้ายถูกบัง ใช้หมุด {pin:?} โดดลงเพื่อค้นชั้น 1"));
+                }
+                continue;
+            }
             jumps.launch_pin = None;
             if missing_frames == 30 {
                 // The map is still usable even if an effect obscures the name.
@@ -2887,6 +3029,7 @@ pub fn run(
         };
         match finish {
             finisher::Decision::Verify(p) => {
+                survey.upper_empty = None;
                 // Block both a fast walk and the last frame of an armed jump.
                 clear = ClearWindow::default();
                 survey.pending_walk = None;
@@ -2914,6 +3057,7 @@ pub fn run(
             survey.pending_walk = None;
             survey.previous = None;
             survey.stalled = 0;
+            survey.upper_empty = None;
             let dx = mob.0 - mx;
             let slots = skills::read(&frame);
             let Some(selected) = skills::choose(skill, slots) else {
@@ -3027,7 +3171,7 @@ pub fn run(
                 let searching = survey.search_lower;
                 let route = back.unwrap_or_else(|| survey.next_step(pin, (mx, my), &obs.mobs));
                 if !searching && survey.search_lower {
-                    s.say("ดันทอง -> ตรวจยอดครบแล้วยังไม่ชนะ กลับตรวจชั้น 2 ทั้งสองฝั่ง");
+                    s.say("ดันทอง -> ตรวจยอดครบแล้วยังไม่ชนะ ลงชั้น 1 เพื่อเริ่มค้นมอนใหม่");
                 }
                 match route {
                     Route::Walk(target) => {
@@ -3419,27 +3563,97 @@ mod tests {
     }
 
     #[test]
-    fn empty_summit_reopens_both_halves_of_floor_two() {
+    fn empty_summit_restarts_the_whole_sweep_at_floor_one() {
         let mut r = Survey { cleared: [true; 6], seen: [[true; 2]; 6], ..Survey::default() };
-        let player = (800,570);
-        assert_eq!(r.next_step((140,-111),player,&[]),Route::Jump(false));
-        for pin in [(140,-77),(140,-47),(140,-12)] {
+        let player = (800, 570);
+        assert_eq!(r.next_step((140, -111), player, &[]), Route::Jump(false));
+        for pin in [(140, -77), (140, -47), (140, -12), (140, 42)] {
             r.landed(pin);
             assert!(r.search_lower);
-            assert_eq!(r.next_step(pin,player,&[]),Route::Jump(false));
+            assert_eq!(r.next_step(pin, player, &[]), Route::Jump(false));
+            assert_eq!(r.cross_to, None);
             assert!(!r.cleared[floor_band(pin.1)]);
         }
-        r.landed((140,42));
+        r.landed((145, 70));
         assert!(!r.search_lower);
-        assert_eq!(r.seen[1], [false; 2]);
-        assert_eq!(r.next_step((140,42),player,&[]),Route::Jump(false));
-        assert_eq!(r.cross_to,Some(1));
-        r.landed((145,70));
-        assert_eq!(r.next_step((98,70),player,&[]),Route::Walk(253.));
-        assert_eq!(r.next_step((253,70),player,&[]),Route::Jump(true));
-        r.landed((212,42));
-        assert_eq!(r.next_step((212,42),player,&[]),Route::Jump(true));
+        assert_eq!(r.seen, [[false; 2]; 6]);
+        assert_eq!(r.cleared, [false; 6]);
+        assert_eq!(r.next_step((145, 70), player, &[]), Route::Walk(98.));
+        assert_eq!(r.next_step((98, 70), player, &[]), Route::Walk(253.));
+        assert_eq!(r.next_step((253, 70), player, &[]), Route::Jump(true));
+        r.landed((212, 42));
+        assert_eq!(r.next_step((212, 42), player, &[]), Route::Jump(false));
+        assert_eq!(r.cross_to, Some(0));
     }
+
+    #[test]
+    fn upper_timer_restarts_after_combat_and_preserves_descent_on_retry() {
+        let t = Instant::now();
+        let mut r = Survey::default();
+        let p = (159, -74);
+        assert!(!r.upper_timeout(p, true, t));
+        assert!(!r.upper_timeout(p, true, t + UPPER_WAIT - Duration::from_millis(1)));
+        assert!(!r.upper_timeout(p, false, t + UPPER_WAIT));
+        assert!(!r.upper_timeout(p, true, t + UPPER_WAIT * 2));
+        assert!(!r.upper_timeout((145, -47), true, t + UPPER_WAIT * 3));
+        assert!(!r.upper_timeout(p, true, t + UPPER_WAIT * 4));
+        assert!(r.upper_timeout((162, -110), true, t + UPPER_WAIT * 5));
+        r.missed_jump();
+        assert_eq!(r.next_step(p, (889, 685), &[]), Route::Jump(false));
+        for pin in [(145, 70), (145, 70), (145, 42), (145, 71), (146, 71), (145, 72)] {
+            assert!(!r.bottom_recovered(pin));
+        }
+        assert!(r.bottom_recovered((145, 70)));
+        assert!(!r.search_lower);
+    }
+
+    #[test]
+    fn narrow_split_pin_requires_a_unique_intact_pair_of_columns() {
+        let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        let add = |f: &mut Frame, x| {
+            paint(f, (239, 256, x, x + 2), [17, 215, 236]);
+            paint(f, (247, 256, x - 1, x), [17, 215, 236]);
+            paint(f, (248, 250, x - 2, x - 1), [17, 215, 236]);
+            paint(f, (245, 247, x + 1, x + 2), [93, 195, 236]);
+        };
+        add(&mut f, 1715);
+        assert_eq!(split_stem(&f), Some((159, 59)));
+        assert_eq!(locked_stem(&f, (159, -74), false), None);
+        let mut broken = f.clone();
+        paint(&mut broken, (246, 247, 1715, 1717), [0; 3]);
+        assert_eq!(split_stem(&broken), None);
+        paint(&mut broken, (235, 260, 1700, 1730), [17, 215, 236]);
+        assert_eq!(split_stem(&broken), None);
+        add(&mut f, 1762);
+        assert_eq!(split_stem(&f), None);
+    }
+
+    #[test]
+    #[ignore = "local screen 1 captures from the split platform"]
+    fn replay_inner_split_pin_and_descent() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        for id in ["gold_chain_error_1", "gold_look_1", "index1"] {
+            let f = v.decode_image(&root.join(format!("shots/{id}.png")))?;
+            let pin = (159, -74);
+            assert_eq!(yellow_stem(&f, true, true), None);
+            assert_eq!(map_pin(&v, &f), Some(pin));
+            assert_eq!(landing::inspect(&f, pin, false, true), landing::Landing::Supported);
+            let mut obscured = f.clone();
+            paint(&mut obscured, (285, 350, 1625, 1840), [0; 3]);
+            assert_eq!(map_pin(&v, &obscured), None);
+            let mut r = Survey::default();
+            let t = Instant::now();
+            assert!(!r.upper_timeout(pin, true, t));
+            assert!(r.upper_timeout(pin, true, t + UPPER_WAIT));
+            assert_eq!(r.next_step(pin, (889, 685), &[]), Route::Jump(false));
+            let (pad, _) = JumpCheck::default().launch_plan(pin, false);
+            assert!(pad < 159.);
+        }
+        Ok(())
+    }
+
 
     #[test]
     fn summit_rescan_preserves_launch_until_the_jump_is_confirmed() {
