@@ -5,8 +5,23 @@ fn menu_vault(v: &Templates, f: &Frame) -> Option<Point> {
     hit(v, f, "menu_vault", (800, 926, 1550, 1690)).filter(|_| menu_visible(v, f))
 }
 
+fn vault_heading(v: &Templates, f: &Frame) -> Option<Point> {
+    if let Some(p) = hit(v, f, "vault_header", (0, 115, 20, 260)) {
+        return Some(p);
+    }
+    // MuMu's controller can cover the house at the left, leaving the Thai title intact.
+    // Only accept the word in its fixed position. Each caller still checks its own controls.
+    let header = v.get("gold_chain/vault_header")?;
+    if header.width <= 96 {
+        return None;
+    }
+    let title = crop(header, (0, header.height as i32, 96, header.width as i32));
+    let (score, point) = v.best(f, &title, (8, 105, 120, 244), true)?;
+    (score >= 0.96).then_some(point)
+}
+
 fn warehouse(v: &Templates, f: &Frame) -> Option<(Point, Point)> {
-    hit(v, f, "vault_header", (0, 115, 20, 260))?;
+    vault_heading(v, f)?;
     // The purple button remains visible through the dimmed modal backdrop.
     if !pixels(f, (990, 998, 336, 370)).all(|p| p[0] > 125 && p[1] < 80 && p[2] > 125) {
         return None;
@@ -68,7 +83,7 @@ enum Key {
 }
 
 fn keypad(v: &Templates, f: &Frame) -> Option<Key> {
-    hit(v, f, "vault_header", (0, 115, 20, 260))?;
+    vault_heading(v, f)?;
     hit(v, f, "vault_title", (258, 355, 655, 837))?; // ที่จะฝาก
     hit(v, f, "vault_available", (430, 513, 392, 606))?; // เงินที่ฝากได้
 
@@ -96,7 +111,7 @@ fn keypad(v: &Templates, f: &Frame) -> Option<Key> {
 }
 
 fn receipt(v: &Templates, f: &Frame) -> Option<Point> {
-    hit(v, f, "vault_header", (0, 115, 20, 260))?;
+    vault_heading(v, f)?;
     // The amount and the width of the receipt vary by character.
     let (left, y) = hit(v, f, "vault_success", (470, 565, 630, 960))?; // ฝาก
     let (right, y2) = hit(v, f, "vault_gold", (470, 565, 960, 1290))?; // ทอง
@@ -141,6 +156,52 @@ pub(super) fn deposit(flow: &Flow<'_, '_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obscured_vault_icon_still_requires_the_title_and_controls() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        let paste = |frame: &mut Frame, key: &str, x: usize, y: usize| {
+            let t = v.get(key).unwrap();
+            for (i, row) in t.bgr.chunks_exact(t.width as usize * 3).enumerate() {
+                let start = ((y + i) * 1920 + x) * 3;
+                frame.bgr[start..start + row.len()].copy_from_slice(row);
+            }
+        };
+        paste(&mut f, "gold_chain/vault_header", 35, 18);
+        paste(&mut f, "gold_chain/vault_deposit", 325, 982);
+        paste(&mut f, "gold_chain/vault_close", 1808, 23);
+        let buttons = warehouse(&v, &f).context("unobstructed warehouse")?;
+        for y in 0..110 {
+            f.bgr[y * 1920 * 3..(y * 1920 + 120) * 3].fill(0);
+        }
+        assert!(hit(&v, &f, "vault_header", (0, 115, 20, 260)).is_none());
+        assert_eq!(warehouse(&v, &f), Some(buttons));
+        assert_eq!(keypad(&v, &f), None);
+        assert_eq!(receipt(&v, &f), None);
+        let mut modal = f.clone();
+        modal.bgr[(990 * 1920 + 336) * 3..(998 * 1920 + 370) * 3].fill(0);
+        assert!(warehouse(&v, &modal).is_none());
+        f.bgr[..115 * 1920 * 3].fill(0);
+        assert!(warehouse(&v, &f).is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "replay a locally recorded MuMu screen without sending input"]
+    fn replay_vault_from_failure_capture() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let f = read_png(&root.join("shots/gold_chain_error_0.png"))?;
+        let (deposit, close) = warehouse(&v, &f).context("warehouse not recognized")?;
+        assert!(deposit.0 < 448 && close.0 > 1790);
+        assert_eq!(keypad(&v, &f), None);
+        assert_eq!(receipt(&v, &f), None);
+        Ok(())
+    }
 
     #[test]
     fn each_glyph_must_match() {
