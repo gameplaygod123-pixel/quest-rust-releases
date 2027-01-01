@@ -90,6 +90,7 @@ pub(super) fn require_templates(v: &Templates) -> Result<()> {
         "gold/revival_tab",
         "gold/revival_heading",
         "gold/enter",
+        "daily/exit",
         "gold/floor_lock",
         "gold/floor_free",
         "gold/floor_label",
@@ -148,6 +149,12 @@ pub(super) fn require_templates(v: &Templates) -> Result<()> {
         "gold_chain/vault_title",
         "gold_chain/vault_zero",
     ])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DungeonOutcome {
+    Cleared,
+    Exhausted,
 }
 
 struct Flow<'a, 'b> {
@@ -264,8 +271,9 @@ impl Flow<'_, '_> {
         fire::sweep(self.s, self.stop)
     }
 
-    fn dungeon(&self, root: &Path, report_start: bool) -> Result<()> {
-        if crate::gold_test::inside_dungeon(self.s.v, &self.s.ensure_landscape()?) {
+    fn dungeon(&self, root: &Path, report_start: bool) -> Result<DungeonOutcome> {
+        let initial = self.s.ensure_landscape()?;
+        if crate::gold_test::inside_dungeon(self.s.v, &initial) {
             self.until(
                 5,
                 "ยืนยันสนามดันทอง",
@@ -276,24 +284,41 @@ impl Flow<'_, '_> {
             }
             self.s.say("ดันทองต่อเนื่อง -> อยู่ในดันทองแล้ว ทำรอบเดิมต่อ");
         } else {
-            self.field()?;
-            // Starting in the field is a new run. Resuming a confirmed
+            // Starting outside is a new run. Resuming a confirmed
             // dungeon must keep characters finished before the interruption.
             if report_start {
                 println!("{PROGRESS_PREFIX}0");
             }
-            crate::supply::before_dungeon(root, self.s, self.stop)?;
-            self.check()?;
-            self.fire_sweep()?;
+            if fire::directory(self.s.v, &initial) {
+                self.until(5, "ยืนยันหน้าดันเจี้ยน", |v, f| {
+                    fire::directory(v, f).then_some(())
+                })?;
+                self.s.say("ดันทองต่อเนื่อง -> อยู่หน้าดันเจี้ยนแล้ว ตรวจรอบดันทอง");
+            } else {
+                self.field()?;
+                crate::supply::before_dungeon(root, self.s, self.stop)?;
+                self.check()?;
+                self.fire_sweep()?;
+            }
         }
         self.check()?;
         let cleared = crate::gold_test::run(
             root, self.s, false, 9.0, false, false, false, false, false, true, true, None,
             self.stop,
-        )?;
+        );
         self.check()?;
-        ensure!(cleared == 1, "ยังไม่ยืนยันว่าพิชิตดันทองสำเร็จ");
-        self.field()
+        match cleared {
+            Err(err) if err.is::<crate::gold_test::NoGoldEntries>() => {
+                let exit = self.until(5, "ยืนยันรอบดันทองหมด", crate::gold_test::gold_exhausted)?;
+                self.tap("รอบดันทองหมดแล้ว ออกจากหน้าดันเจี้ยน", exit)?;
+                Ok(DungeonOutcome::Exhausted)
+            }
+            result => {
+                ensure!(result? == 1, "ยังไม่ยืนยันว่าพิชิตดันทองสำเร็จ");
+                self.field()?;
+                Ok(DungeonOutcome::Cleared)
+            }
+        }
     }
 }
 
@@ -327,19 +352,27 @@ pub fn run(root: &Path, s: &Screen, stop: Option<&Path>, resume_next: bool) -> R
                 }
             }
         }
+        let mut ordinal = 0;
         loop {
             flow.check()?;
-            s.say(format!("ดันทองต่อเนื่อง -> เริ่มตัวละครลำดับที่ {}", completed + 1));
-            flow.dungeon(root, report_progress && completed == 0)?;
-            mail::collect(&flow)?;
-            vault::deposit(&flow)?;
-            completed += 1;
-            if report_progress {
-                println!("{PROGRESS_PREFIX}{completed}");
+            ordinal += 1;
+            s.say(format!("ดันทองต่อเนื่อง -> เริ่มตัวละครลำดับที่ {ordinal}"));
+            match flow.dungeon(root, report_progress && ordinal == 1)? {
+                DungeonOutcome::Exhausted => {
+                    s.say("ดันทองต่อเนื่อง -> ข้ามตัวที่หมดรอบ ไปตัวละครถัดไป");
+                }
+                DungeonOutcome::Cleared => {
+                    mail::collect(&flow)?;
+                    vault::deposit(&flow)?;
+                    completed += 1;
+                    if report_progress {
+                        println!("{PROGRESS_PREFIX}{completed}");
+                    }
+                    s.say(format!(
+                        "ดันทองต่อเนื่อง -> รับรางวัลและฝากเงินครบ {completed} ตัวละคร"
+                    ));
+                }
             }
-            s.say(format!(
-                "ดันทองต่อเนื่อง -> รับรางวัลและฝากเงินครบ {completed} ตัวละคร"
-            ));
             if !roster.advance(&flow)? {
                 s.say("ดันทองต่อเนื่อง -> ถึงตัวสุดท้ายแล้ว หยุดที่หน้าเลือกตัวละคร");
                 return Ok(());

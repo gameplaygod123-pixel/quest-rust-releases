@@ -342,7 +342,8 @@ fn thin_top_stem(f: &Frame) -> Option<Point> {
     let yellow = |x: i32, y: i32| {
         let i = (y*1920 + x) as usize * 3;
         let p = &f.bgr[i..i+3];
-        p[0] < 85 && p[1] >= 182 && p[2] >= 210 && p[2].abs_diff(p[1]) < 36
+        // Half-size interpolation can dim the thin core against the summit notch.
+        p[0] < 85 && p[1] >= 182 && p[2] >= 200 && p[2].abs_diff(p[1]) < 36
     };
     let mut found: Option<Point> = None;
     for x in MAP_EXPANDED.2+87..=MAP_EXPANDED.2+264 {
@@ -1922,7 +1923,7 @@ pub fn inspect_original(v: &Templates, f: &Frame) -> Result<serde_json::Value> {
 
 pub fn inspect(v: &Templates, frame: &Frame, tracker: &mut Tracker) -> Result<serde_json::Value> {
     if revival(v, frame) {
-        return Ok(serde_json::json!({"lowest":lowest_open(v,frame)}));
+        return Ok(serde_json::json!({"lowest":lowest_open(v,frame), "no_free_entries":gold_exhausted(v,frame).is_some()}));
     }
     let mut obs = observe(v, frame, tracker.last)?;
     let raw = obs.player;
@@ -2165,6 +2166,63 @@ fn lowest_open(v: &Templates, f: &Frame) -> Option<(usize, Point, bool)> {
     target
 }
 
+#[derive(Debug)]
+pub(super) struct NoGoldEntries;
+
+impl std::fmt::Display for NoGoldEntries {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("ดันทอง -> รอบเข้าฟรีหมดแล้ว")
+    }
+}
+impl std::error::Error for NoGoldEntries {}
+
+// Normalized template matching also accepts the disabled button. Sample both
+// margins, away from the label, and leave ambiguous images undecided.
+#[derive(Debug, PartialEq, Eq)]
+enum EnterColor {
+    Bright,
+    Dim,
+}
+
+fn enter_color(f: &Frame) -> Option<EnterColor> {
+    let margin = |left| {
+        let mut bright = 0;
+        let mut dim = 0;
+        for c in pixels(f, (925, 962, left, left + 50)) {
+            if c[0] < 70 && c[1] >= 155 && c[2] >= 210 {
+                bright += 1;
+            } else if c[0] < 50 && (82..=150).contains(&c[1]) && (115..=180).contains(&c[2]) {
+                dim += 1;
+            }
+        }
+        match (bright, dim) {
+            (1550.., _) => Some(EnterColor::Bright),
+            (_, 1550..) => Some(EnterColor::Dim),
+            _ => None,
+        }
+    };
+    let left = margin(1560)?;
+    (margin(1750)? == left).then_some(left)
+}
+
+pub(super) fn gold_exhausted(v: &Templates, f: &Frame) -> Option<Point> {
+    if enter_color(f) != Some(EnterColor::Dim) {
+        return None;
+    }
+    // Reject locked floors, overlays and loading frames. The gem offer is
+    // evidence only. The only actionable point here is the page exit.
+    lowest_open(v, f)?;
+    let white = pixels(f, (200, 230, 365, 403))
+        .filter(|c| c.iter().all(|&channel| channel >= 241))
+        .count();
+    if white < 1000 || v.find(f, "gold_chain/fire_loading", (545, 630, 818, 1100), 0.78, true).is_some() {
+        return None;
+    }
+    v.find(f, "gold/enter", (883, 1010, 1470, 1880), 0.90, false)?;
+    v.find(f, "gold_chain/fire_paid", (765, 883, 1480, 1880), 0.87, false)?;
+    v.find(f, "daily/exit", (0, 110, 1770, 1920), 0.91, true)
+}
+
 fn enter_gold(s: &Screen, mut frame: Frame, stop: Option<&Path>, preview: bool) -> Result<bool> {
     let mut target = None;
     let mut checked = None;
@@ -2222,13 +2280,24 @@ fn enter_gold(s: &Screen, mut frame: Frame, stop: Option<&Path>, preview: bool) 
             ensure!(arrived.is_some(), "ดันทอง -> ยังไม่พบชื่อแผนที่หลังยืนยัน");
             return Ok(true);
         }
+        if gold_exhausted(s.v, &frame).is_some() {
+            wait(0.35);
+            if stopped(stop) {
+                return Ok(false);
+            }
+            frame = s.ensure_landscape()?;
+            if gold_exhausted(s.v, &frame).is_some() {
+                return Err(NoGoldEntries.into());
+            }
+            continue;
+        }
         if requested {
             wait(0.3);
             frame = s.ensure_landscape()?;
             continue;
         }
         if directory(s.v, &frame) {
-            if !picked {
+            if !picked && !revival(s.v, &frame) {
                 if let Some(p) =
                     s.v.find(&frame, "gold/revival_tab", (240, 600, 0, 340), 0.90, true)
                 {
@@ -2261,6 +2330,7 @@ fn enter_gold(s: &Screen, mut frame: Frame, stop: Option<&Path>, preview: bool) 
                 }
                 if let Some(p) =
                     s.v.find(&frame, "gold/enter", (883, 1010, 1470, 1880), 0.94, false)
+                        .filter(|_| enter_color(&frame) == Some(EnterColor::Bright))
                 {
                     if stopped(stop) {
                         return Ok(false);
@@ -3000,6 +3070,56 @@ pub fn run(
 mod tests {
     use super::*;
 
+    fn paint(f: &mut Frame, (top, bottom, left, right): Region, color: [u8; 3]) {
+        for y in top..bottom {
+            for x in left..right {
+                let pos = (y as usize * f.width as usize + x as usize) * 3;
+                f.bgr[pos..pos + 3].copy_from_slice(&color);
+            }
+        }
+    }
+
+    #[test]
+    fn enter_button_needs_two_consistent_margins() {
+        let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        assert_eq!(enter_color(&f), None);
+        paint(&mut f, (900, 990, 1500, 1850), [7, 120, 149]);
+        assert_eq!(enter_color(&f), Some(EnterColor::Dim));
+        paint(&mut f, (900, 990, 1500, 1650), [13, 208, 254]);
+        assert_eq!(enter_color(&f), None);
+        paint(&mut f, (900, 990, 1650, 1850), [13, 208, 254]);
+        assert_eq!(enter_color(&f), Some(EnterColor::Bright));
+    }
+
+    #[test]
+    #[ignore = "local screen 2 dungeon directory capture"]
+    fn replay_exhausted_gold_entries() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let f = v.decode_image(&root.join("shots/directory2.png"))?;
+        assert_eq!(enter_color(&f), Some(EnterColor::Dim));
+        assert!(gold_exhausted(&v, &f).is_some());
+        for region in [
+            (125, 235, 395, 857),   // another dungeon
+            (200, 230, 365, 403),   // overlay
+            (765, 883, 1480, 1880), // missing gem offer
+            (0, 110, 1770, 1920),   // no exit
+            (118, 235, 876, 1080),  // floor not loaded
+        ] {
+            let mut changed = f.clone();
+            paint(&mut changed, region, [0; 3]);
+            assert!(gold_exhausted(&v, &changed).is_none(), "{region:?}");
+        }
+        let mut ready = f.clone();
+        for x in [1560, 1750] {
+            paint(&mut ready, (925, 962, x, x + 50), [13, 208, 254]);
+        }
+        assert_eq!(enter_color(&ready), Some(EnterColor::Bright));
+        assert!(gold_exhausted(&v, &ready).is_none());
+        Ok(())
+    }
+
     #[test]
     fn name_rescan_stays_on_the_continuous_floor_and_never_repeats_blindly() {
         assert_eq!(name_rescan_step((141, 71), false), Some(8));
@@ -3656,6 +3776,12 @@ mod tests {
         paint(&mut f,1716);
         assert_eq!(thin_top_stem(&f),Some((162,22)));
         assert_eq!(locked_stem(&f,(162,-76),true),None);
+        // Reproduce the four dim pixels in the middle of the summit pin.
+        for y in 206..=209 {
+            let off = (y * 1920 + 1718) * 3;
+            f.bgr[off..off+3].copy_from_slice(&[22, 190, 204]);
+        }
+        assert_eq!(thin_top_stem(&f), Some((162, 22)));
         let i = (207*1920+1718)*3;
         f.bgr[i..i+3].fill(0);
         assert_eq!(thin_top_stem(&f),None);
