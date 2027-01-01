@@ -38,10 +38,94 @@ struct Action {
     args: &'static [&'static str],
 }
 
+// A single-line row keeps all seven farm commands accessible in narrow windows.
+fn action_grid(
+    ui: &mut egui::Ui,
+    actions: &'static [Action],
+    enabled: bool,
+) -> Option<&'static Action> {
+    let columns = match ui.available_width() {
+        w if w >= 1080.0 => 3,
+        w if w >= 680.0 => 2,
+        _ => 1,
+    };
+    ui.spacing_mut().item_spacing.y = if columns == 1 { 4.0 } else { 6.0 };
+    let mut clicked = None;
+    for row in actions.chunks(columns) {
+        ui.columns(columns, |cells| {
+            for (cell, action) in cells.iter_mut().zip(row) {
+                if action_row(cell, action, enabled, columns == 1) {
+                    clicked = Some(action);
+                }
+            }
+        });
+    }
+    clicked
+}
+
+fn action_row(ui: &mut egui::Ui, action: &Action, enabled: bool, compact: bool) -> bool {
+    let (title, caption) = action.labels();
+    let trial = action.args.contains(&"--single-entry");
+    let hint = match action.args[0] {
+        "farm" => "เติมยาเมื่อเหลือต่ำกว่า 200 • แลกป้ายทุก 15 นาที",
+        "gold-chain" => "ตรวจยา → รับจดหมาย → ฝาก MAX → เปลี่ยนตัว",
+        _ => action.detail,
+    };
+    let fill = if trial {
+        Color32::from_rgb(106, 73, 31)
+    } else {
+        Color32::from_rgb(30, 102, 83)
+    };
+    let ink = if trial {
+        Color32::from_rgb(255, 220, 149)
+    } else {
+        Color32::from_rgb(202, 255, 234)
+    };
+    let height = if compact { 30.0 } else { 42.0 };
+    egui::Frame::new()
+        .fill(PANEL)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(11, if compact { 3 } else { 8 }))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let width = if caption == action.name { 112.0 } else { 76.0 };
+                    let button = egui::Button::new(RichText::new(caption).strong().color(ink))
+                        .fill(fill)
+                        .corner_radius(6)
+                        .min_size(Vec2::new(width, 30.0));
+                    let response = ui.add_enabled(enabled, button);
+                    let help = format!("{title}\n{}", action.detail);
+                    let clicked = response.on_hover_text(&help).clicked();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            if compact {
+                                ui.add_space(4.0);
+                            }
+                            ui.add(egui::Label::new(RichText::new(title).size(16.0).strong()).truncate())
+                                .on_hover_text(&help);
+                            if !compact {
+                                ui.add(egui::Label::new(RichText::new(hint).size(13.0).color(MUTED)).truncate())
+                                    .on_hover_text(action.detail);
+                            }
+                        },
+                    );
+                    clicked
+                },
+            ).inner
+        }).inner
+}
+
 impl Action {
     fn labels(&self) -> (&'static str, &'static str) {
         if self.args[0] == "gold-chain" {
-            ("กวาดล้างเปลวเพลิง → ดันทอง Pass 4.3.3", self.name)
+            ("กวาดล้าง → ดันทอง Pass 4.3.3", self.name)
         } else if self.args.contains(&"--pass433") {
             ("ดันทอง · Pass 4.3.3", self.name)
         } else {
@@ -94,7 +178,7 @@ const FARM: &[Action] = &[
         args: &["gold-chain"],
     },
     Action {
-        name: "ฟามดันทอง(ต้นฉบับ)",
+        name: "ฟาร์มดันทอง (ต้นฉบับ)",
         detail: "เข้าดันแบบใหม่ • ล่าแบบต้นฉบับ • โดดคู่ 0.4 วินาที",
         args: &["gold", "--original"],
     },
@@ -396,6 +480,91 @@ struct Dashboard {
     money: BTreeMap<i32, u64>,
 }
 
+fn device_row(
+    ui: &mut egui::Ui,
+    device: &InstanceInfo,
+    selected: &mut bool,
+    job: Option<&Job>,
+    status: Option<&str>,
+    count: Option<u64>,
+) -> bool {
+    let fill = if *selected && device.running {
+        Color32::from_rgb(29, 58, 57)
+    } else {
+        PANEL
+    };
+    let (label, color) = match job {
+        Some(job) if job.stopping => ("กำลังหยุด…", RED),
+        Some(job) => (job.label.as_str(), GREEN),
+        None if !device.running => ("ปิดอยู่", MUTED),
+        None => (
+            status.unwrap_or("พร้อม"),
+            if status.is_some() { MUTED } else { GREEN },
+        ),
+    };
+    let simple = job.is_none() && count.is_none() && (!device.running || status.is_none());
+    let name = || egui::Label::new(RichText::new(&device.name).size(13.0).color(MUTED)).truncate();
+    let mut stop = false;
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 32.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let id = RichText::new(format!("จอ {}", device.index)).strong();
+                    ui.add_enabled(device.running, egui::Checkbox::new(selected, id));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(job) = job {
+                            stop = ui
+                                .add_enabled(
+                                    !job.stopping,
+                                    egui::Button::new(RichText::new("หยุด").color(RED))
+                                        .min_size(Vec2::new(38.0, 25.0)),
+                                )
+                                .clicked();
+                        }
+                        if simple {
+                            ui.label(RichText::new(label).size(13.0).color(color));
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(name()).on_hover_text(&device.name);
+                                },
+                            );
+                        } else {
+                            // Keep progress and Stop visible without growing a running row.
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.horizontal(|ui| {
+                                    ui.set_height(16.0);
+                                    if let Some(n) = count {
+                                        ui.label(
+                                            RichText::new(format!("สำเร็จ {n} ตัว"))
+                                                .size(13.0)
+                                                .color(GREEN),
+                                        )
+                                        .on_hover_text("ดันทองต่อเนื่อง • รับของและฝากเงินครบแล้ว");
+                                    }
+                                    ui.add(name()).on_hover_text(&device.name);
+                                });
+                                ui.add(
+                                    egui::Label::new(RichText::new(label).size(13.0).color(color))
+                                        .truncate(),
+                                )
+                                .on_hover_text(label);
+                            });
+                        }
+                    });
+                },
+            );
+        });
+    stop
+}
+
 impl Dashboard {
     fn new(root: &Path, ctx: &egui::Context) -> Self {
         let (tx, receiver) = mpsc::sync_channel(2048);
@@ -691,7 +860,6 @@ impl Dashboard {
                 );
             });
         });
-        ui.add_space(3.0);
         let hint = if self.tab == ACCOUNTS_TAB {
             "เลือกจอในหน้าบัญชีเกมเพื่อบันทึกทีละจอ ช่องเลือกงานทางซ้ายไม่มีผลกับบัญชี"
         } else {
@@ -701,21 +869,31 @@ impl Dashboard {
     }
 
     fn device_list(&mut self, ui: &mut egui::Ui) {
-        ui.heading("เครื่อง MuMu");
         let online = self.devices.iter().filter(|d| d.running).count();
+        ui.spacing_mut().item_spacing.y = 4.0;
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("เปิดอยู่ {online} / {}", self.devices.len())).color(GREEN),
-            );
-            if ui
-                .add_enabled(!self.refreshing, egui::Button::new("รีเฟรช"))
-                .clicked()
-            {
-                self.refresh();
-            }
+            ui.heading("เครื่อง MuMu");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("เปิด {online}/{}", self.devices.len())).color(GREEN),
+                );
+                if self.refreshing {
+                    ui.spinner();
+                }
+            });
         });
         ui.horizontal(|ui| {
-            if ui.button("เลือกทั้งหมด").clicked() {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = Vec2::new(5.0, 3.0);
+            let narrow = ui.available_width() < 215.0;
+            if ui
+                .button(if narrow {
+                    "เลือกหมด"
+                } else {
+                    "เลือกทั้งหมด"
+                })
+                .clicked()
+            {
                 self.selected = self
                     .devices
                     .iter()
@@ -723,13 +901,23 @@ impl Dashboard {
                     .map(|d| d.index)
                     .collect();
             }
-            if ui.button("ยกเลิกเลือก").clicked() {
+            if ui
+                .button(if narrow {
+                    "ยกเลิก"
+                } else {
+                    "ยกเลิกเลือก"
+                })
+                .clicked()
+            {
                 self.selected.clear();
             }
+            if ui
+                .add_enabled(!self.refreshing, egui::Button::new("รีเฟรช"))
+                .clicked()
+            {
+                self.refresh();
+            }
         });
-        if self.refreshing {
-            ui.spinner();
-        }
         if let Some(error) = &self.device_error {
             ui.colored_label(RED, error);
         }
@@ -742,103 +930,30 @@ impl Dashboard {
             .id_salt("devices")
             .show(ui, |ui| {
                 for device in &self.devices {
-                    let job = self.jobs.get(&device.index);
-                    let active = job.is_some();
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::same(7))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
-                            ui.horizontal(|ui| {
-                                let mut selected = self.selected.contains(&device.index);
-                                if ui
-                                    .add_enabled(
-                                        device.running,
-                                        egui::Checkbox::new(&mut selected, ""),
-                                    )
-                                    .changed()
-                                {
-                                    if selected {
-                                        self.selected.insert(device.index);
-                                    } else {
-                                        self.selected.remove(&device.index);
-                                    }
-                                }
-                                ui.label(RichText::new(format!("จอ {}", device.index)).strong());
-                                ui.label(
-                                    RichText::new(if device.running { "●" } else { "○" })
-                                        .color(if active { GREEN } else { MUTED }),
-                                );
-                                if let Some(count) = self.gold_progress.counts.get(&device.index) {
-                                    ui.label(
-                                        RichText::new(format!("สำเร็จ {count} ตัว"))
-                                            .size(14.0)
-                                            .strong()
-                                            .color(GREEN),
-                                    )
-                                    .on_hover_text("ดันทองต่อเนื่อง • รับของและฝากเงินครบแล้ว");
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&device.name).size(13.0).color(MUTED),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&device.name);
-                            });
-                            let status = if let Some(job) = job {
-                                if job.stopping {
-                                    "กำลังหยุด…".to_owned()
-                                } else {
-                                    job.label.clone()
-                                }
-                            } else if !device.running {
-                                "ปิดอยู่".into()
-                            } else {
-                                self.statuses
-                                    .get(&device.index)
-                                    .cloned()
-                                    .unwrap_or_else(|| "พร้อม".into())
-                            };
-                            ui.horizontal(|ui| {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if let Some(job) = job {
-                                            if ui
-                                                .add_enabled(
-                                                    !job.stopping,
-                                                    egui::Button::new(
-                                                        RichText::new("หยุด").color(RED),
-                                                    )
-                                                    .small(),
-                                                )
-                                                .clicked()
-                                            {
-                                                stops.push(device.index);
-                                            }
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&status).size(13.0).color(
-                                                            if active { GREEN } else { MUTED },
-                                                        ),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(&status);
-                                            },
-                                        );
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(3.0);
+                    let was_selected = self.selected.contains(&device.index);
+                    let mut selected = was_selected;
+                    let stop = ui
+                        .push_id(device.index, |ui| {
+                            device_row(
+                                ui,
+                                device,
+                                &mut selected,
+                                self.jobs.get(&device.index),
+                                self.statuses.get(&device.index).map(String::as_str),
+                                self.gold_progress.counts.get(&device.index).copied(),
+                            )
+                        })
+                        .inner;
+                    if selected != was_selected {
+                        if selected {
+                            self.selected.insert(device.index);
+                        } else {
+                            self.selected.remove(&device.index);
+                        }
+                    }
+                    if stop {
+                        stops.push(device.index);
+                    }
                 }
             });
         for index in stops {
@@ -878,6 +993,7 @@ impl Dashboard {
         });
         let previous_tab = self.tab;
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding = Vec2::new(11.0, 4.0);
             for (i, label) in ["เควส", "ฟาร์ม / ต่อสู้", "ขาย / จัดการ", "บัญชีเกม"].iter().enumerate()
             {
                 ui.selectable_value(&mut self.tab, i, *label);
@@ -895,53 +1011,23 @@ impl Dashboard {
         }
         let actions = [QUEST, FARM, MARKET][self.tab];
         let enabled = ready > 0 && !self.installing && !self.closing;
-        // Leave the controls and log visible even at the minimum window height.
-        if actions.len() > 6 {
-            egui::ScrollArea::vertical()
-                .id_salt("farm-actions")
-                .max_height((ui.available_height() - 210.0).max(150.0))
-                .auto_shrink([false, true])
-                .show(ui, |ui| self.action_grid(ui, actions, enabled));
-        } else {
-            self.action_grid(ui, actions, enabled);
-        }
+        // Reserve space for tools and the log. Only the action list scrolls on short windows.
+        egui::ScrollArea::vertical()
+            .id_salt(("actions", self.tab))
+            .max_height((ui.available_height() - 157.0).max(130.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if let Some(action) = action_grid(ui, actions, enabled) {
+                    self.start_selected(action);
+                }
+            });
+        ui.add_space(4.0);
         self.utility_buttons(ui, enabled);
     }
 
-    fn action_grid(&mut self, ui: &mut egui::Ui, actions: &'static [Action], enabled: bool) {
-        for row in actions.chunks(2) {
-            ui.columns(2, |columns| {
-                for (column, action) in columns.iter_mut().zip(row.iter()) {
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .corner_radius(9)
-                        .inner_margin(egui::Margin::same(10))
-                        .show(column, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            let (title, caption) = action.labels();
-                            ui.label(RichText::new(title).size(16.0).strong());
-                            ui.label(RichText::new(action.detail).size(13.0).color(MUTED));
-                            ui.add_space(5.0);
-                            if ui
-                                .add_enabled(
-                                    enabled,
-                                    egui::Button::new(RichText::new(caption).strong())
-                                        .fill(Color32::from_rgb(39, 95, 78))
-                                        .min_size(Vec2::new(ui.available_width(), 29.0)),
-                                )
-                                .clicked()
-                            {
-                                self.start_selected(action);
-                            }
-                        });
-                }
-            });
-            ui.add_space(6.0);
-        }
-    }
-
     fn utility_buttons(&mut self, ui: &mut egui::Ui, enabled: bool) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
             if ui
                 .add_enabled(enabled, egui::Button::new(NATIVE_CHECK.name))
                 .clicked()
@@ -1109,7 +1195,7 @@ impl eframe::App for Dashboard {
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::same(14)),
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ui, |ui| self.header(ui));
         egui::Panel::left("devices")
@@ -1131,7 +1217,7 @@ impl eframe::App for Dashboard {
             )
             .show(ui, |ui| {
                 self.actions(ui);
-                ui.add_space(12.0);
+                ui.add_space(4.0);
                 ui.separator();
                 self.log_panel(ui);
             });
@@ -1199,6 +1285,79 @@ pub fn run(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_devices_fit_the_short_dashboard_even_with_jobs() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let job = Job {
+            label: "ดันทองต่อเนื่อง • กำลังรับจดหมายและฝากเงิน".into(),
+            stop: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        // 620pt window minus header, panel margins and device toolbar.
+        for width in [186.0, 226.0, 316.0] {
+            for active in [false, true] {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let top = ui.cursor().top();
+                    for index in 0..10 {
+                        let device = InstanceInfo {
+                            index,
+                            name: format!("MuMu {index} ชื่อยาวสำหรับทดสอบการตัดข้อความ"),
+                            adb_port: 0,
+                            serial: String::new(),
+                            running: active || index % 2 == 0,
+                            pid: None,
+                        };
+                        let mut selected = device.running;
+                        let row = ui.push_id(index, |ui| {
+                            device_row(
+                                ui,
+                                &device,
+                                &mut selected,
+                                active.then_some(&job),
+                                None,
+                                active.then_some(6),
+                            )
+                        });
+                        assert!(!row.inner);
+                        assert_eq!(selected, device.running);
+                        assert!(
+                            row.response.rect.width() <= width + 1.0,
+                            "row {:?}",
+                            row.response.rect
+                        );
+                    }
+                    let height = ui.min_rect().bottom() - top;
+                    assert!(
+                        height <= 445.0,
+                        "width={width} active={active} height={height}"
+                    );
+                });
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn farm_commands_fit_without_scrolling() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        // Space left after the sidebar, toolbar and log at minimum and default sizes.
+        for (width, height) in [(428.0, 290.0), (518.0, 290.0), (850.0, 270.0), (1200.0, 210.0)] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(width);
+                let start = ui.cursor().top();
+                assert!(action_grid(ui, FARM, true).is_none());
+                let used = ui.min_rect().bottom() - start;
+                assert!(used <= height, "width {width} used {used} of {height}");
+                assert!(ui.min_rect().width() <= width + 1.0);
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn resumed_dungeon_keeps_only_the_interrupted_run() {
