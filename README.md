@@ -151,8 +151,8 @@ OpenCV และภาพเทมเพลตอยู่ในโฟลเด�
 
 ยังไม่ได้ทดสอบการแตะเกมบน MuMu/LDPlayer ที่กำลังเปิดอยู่ การเปลี่ยนชาแนล ซื้อ/ขาย และการเดินเควสจริงจึงต้องทดสอบกับเกมก่อนใช้งานต่อเนื่อง
 
-## v0.2.77
+## v0.2.80
 
-ดาวน์โหลดจาก [GitHub Releases](https://github.com/gameplaygod123-pixel/quest-rust-releases/releases/latest) และอ่าน [บันทึกการเปลี่ยนแปลง](https://github.com/gameplaygod123-pixel/quest-rust-releases/releases/tag/v0.2.77)
+ดาวน์โหลดจาก [GitHub Releases](https://github.com/gameplaygod123-pixel/quest-rust-releases/releases/latest) และอ่าน [บันทึกการเปลี่ยนแปลง](https://github.com/gameplaygod123-pixel/quest-rust-releases/releases/tag/v0.2.80)
 
 สำหรับการ build จาก Git ให้นำโฟลเดอร์ `runtime` และ DLL ที่อยู่ข้าง QuestRust.exe จาก ZIP ของรุ่นเดียวกันมาไว้ในโฟลเดอร์โครงการก่อนรัน `BUILD.bat` และ `cargo test --release --locked` บน Windows x64 ภาพทดสอบอยู่ใน `tests/fixtures` และไม่ต้องใช้จอเกมสำหรับชุดทดสอบปกติ

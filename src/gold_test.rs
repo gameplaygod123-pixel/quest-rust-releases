@@ -173,6 +173,25 @@ fn dungeon_cleared(frame: &Frame) -> bool {
 }
 
 const MAP_TOGGLE: Region = (120, 166, 1556, 1600);
+
+fn map_plus(v: &Templates, f: &Frame) -> Option<Point> {
+    let (score, (x, y)) = v.best(f, v.get("gold/map_plus")?, MAP_TOGGLE, true)?;
+    if score >= 0.90 {
+        return Some((x, y));
+    }
+    // A ledge showing through the 960x540 map can lower a real plus to 0.898.
+    // Require the fixed toggle location and both ends of its vertical stroke.
+    if !v.half_ui() || score < 0.88 || (x - 1572).abs() > 3 || (y - 140).abs() > 3 {
+        return None;
+    }
+    let stroke = |top| {
+        pixels(f, (top, top + 5, x - 3, x + 2))
+            .filter(|p| p.iter().all(|&c| c > 215))
+            .count() >= 12
+    };
+    (stroke(y - 9) && stroke(y + 4)).then_some((x, y))
+}
+
 fn expanded(v: &Templates, f: &Frame) -> bool {
     let white = |r| pixels(f, r).filter(|p| p.iter().all(|&c| c > 215)).count();
     let minus = v.get("gold/map_minus").and_then(|t| v.best(f, t, MAP_TOGGLE, true));
@@ -236,7 +255,7 @@ impl MapRecovery {
             );
         }
         if elapsed >= Duration::from_millis(500) && self.taps < 4 {
-            if let Some(p) = s.v.find(frame, "gold/map_plus", MAP_TOGGLE, 0.90, true) {
+            if let Some(p) = map_plus(s.v, frame) {
                 wait(0.2);
                 let next = s.ensure_landscape()?;
                 if !stopped(stop)
@@ -244,9 +263,7 @@ impl MapRecovery {
                     && on_gold_map(s.v, &next)
                     && !expanded(s.v, &next)
                     && hp_ratio(s.v, &next) >= 0.025
-                    && s.v
-                        .find(&next, "gold/map_plus", MAP_TOGGLE, 0.90, true)
-                        .is_some()
+                    && map_plus(s.v, &next).is_some()
                 {
                     self.taps += 1;
                     s.say(format!("ดันทอง -> พบแผนที่ย่อ กดขยาย {}/4", self.taps));
@@ -2049,7 +2066,7 @@ pub fn inspect(v: &Templates, frame: &Frame, tracker: &mut Tracker) -> Result<se
     Ok(
         serde_json::json!({"skills":skills::read(frame), "low_hp_check":finish, "ground":ground, "step_limits":limits, "top_span":span, "band":pin.map(|p|floor_band(p.1)),
             "fast_lane":pin.map(footing::fast_lane), "landing_up":destination(true), "landing_down":destination(false),
-            "expanded":large,"plus":v.find(frame,"gold/map_plus",MAP_TOGGLE,0.90,true),"mobs": obs.mobs, "player": obs.player, "pin":obs.marker,"raw":raw,"map_x": obs.marker.map(|p|p.0), "cleared": obs.cleared,
+            "expanded":large,"plus":map_plus(v, frame),"mobs": obs.mobs, "player": obs.player, "pin":obs.marker,"raw":raw,"map_x": obs.marker.map(|p|p.0), "cleared": obs.cleared,
             "on_gold_map":on_map, "gold_hud":hud, "hp_ratio":hp_ratio(v,frame)}),
     )
 }
@@ -4045,6 +4062,36 @@ mod tests {
     }
 
     #[test]
+    fn compact_map_plus_over_a_ledge_is_specific_to_half_ui() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        // Only the normalized toggle area is stored, without the rest of the screen.
+        let toggle = v.decode_image(&root.join("tests/fixtures/gold_map_plus_540.png"))?;
+        let (top, bottom, left, right) = MAP_TOGGLE;
+        assert_eq!((toggle.width as i32, toggle.height as i32), (right - left, bottom - top));
+        let mut f = Frame { width: 1920, height: 1080, bgr: vec![0; 1920 * 1080 * 3] };
+        let place = |frame: &mut Frame, offset: i32| {
+            for (row, data) in toggle.bgr.chunks_exact(toggle.width as usize * 3).enumerate() {
+                let start = ((top as usize + row) * 1920 + (left + offset) as usize) * 3;
+                frame.bgr[start..start + data.len()].copy_from_slice(data);
+            }
+        };
+        place(&mut f, 0);
+        assert_eq!(map_plus(&v, &f), None);
+        v.prepare_half_ui();
+        assert_eq!(map_plus(&v, &f), Some((1572, 140)));
+        assert!(!expanded(&v, &f));
+        for (y1, y2) in [(131, 136), (144, 149)] {
+            let mut obscured = f.clone();
+            paint(&mut obscured, (y1, y2, 1568, 1576), [40; 3]);
+            assert_eq!(map_plus(&v, &obscured), None);
+        }
+        place(&mut f, 6);
+        assert_eq!(map_plus(&v, &f), None);
+        Ok(())
+    }
+
+    #[test]
     fn small_dungeon_tracks_the_plate_and_narrow_pin() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut v = Templates::load(&root.join("templates"))?;
@@ -4061,6 +4108,7 @@ mod tests {
         for (kind, band, x, y) in [("bottom", 0, 167, 782), ("ledge", 3, 111, 580)] {
             let f = read(kind)?;
             assert!(on_gold_map(&v, &f) && expanded(&v, &f), "{kind}");
+            assert_eq!(map_plus(&v, &f), None, "already expanded: {kind}");
             let obs = observe(&v, &f, None)?;
             let pin = obs.marker.context("no minimap pin")?;
             assert!((pin.0 - x).abs() <= 3, "{kind}: {pin:?}");
@@ -4095,6 +4143,7 @@ mod tests {
         }
         let mut spawn = read("spawn")?;
         assert!(on_gold_map(&v, &spawn));
+        assert_eq!(map_plus(&v, &spawn), Some((1572, 140)));
         assert!(hp_ratio(&v, &spawn) > 0.55);
         assert!(!v.contains(&spawn, "gold/inside_exit", (0, 82, 1660, 1785), 0.90));
         assert!(gold_field(&v, &spawn));
