@@ -171,7 +171,22 @@ fn menu_button(v: &Templates, f: &Frame) -> Option<Point> {
 
 fn mail_icon(v: &Templates, f: &Frame) -> Option<Point> {
     let area = (0, 85, 1500, 1620);
-    hit(v, f, "mail_icon", area).or_else(|| hit(v, f, "mail_badge", area))
+    hit(v, f, "mail_icon", area)
+        .or_else(|| hit(v, f, "mail_badge", area))
+        .or_else(|| {
+            // Both icons share the white folds below the notification counter.
+            // Strip the transparent margins and suppress coloured scenery.
+            let mut folds = crop(v.get("gold_chain/mail_badge")?, (0, 23, 8, 46));
+            let mut hud = crop(f, area);
+            for image in [&mut folds, &mut hud] {
+                for pixel in image.bgr.chunks_exact_mut(3) {
+                    let white = pixel[0].min(pixel[1]).min(pixel[2]);
+                    pixel.fill(white.saturating_sub(160).saturating_mul(3));
+                }
+            }
+            let (score, (x, y)) = v.best(&hud, &folds, WHOLE, true)?;
+            (score >= 0.90).then_some((area.2 + x, area.0 + y))
+        })
 }
 
 fn menu_visible(v: &Templates, f: &Frame) -> bool {
@@ -397,6 +412,37 @@ pub fn run(root: &Path, s: &Screen, stop: Option<&Path>, resume_next: bool) -> R
 #[cfg(test)]
 mod start_tests {
     use super::*;
+
+    #[test]
+    fn mail_folds_survive_changing_scenery_and_require_an_envelope() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        let mut f = Frame { width: 1920, height: 85, bgr: vec![0; 1920 * 85 * 3] };
+        for half in [false, true] {
+            if half {
+                v.prepare_half_ui();
+            }
+            let badge = v.get("gold_chain/mail_badge").unwrap();
+            let folds = crop(badge, (0, 23, 8, 46));
+            for (x, bg) in [(1542, [220, 188, 30]), (1546, [62, 225, 198])] {
+                for p in f.bgr.chunks_exact_mut(3) {
+                    p.copy_from_slice(&bg);
+                }
+                assert_eq!(mail_icon(&v, &f), None);
+                for (dy, row) in folds.bgr.chunks_exact(38 * 3).enumerate() {
+                    let start = ((30 + dy) * 1920 + x) * 3;
+                    f.bgr[start..start + row.len()].copy_from_slice(row);
+                }
+                assert_eq!(mail_icon(&v, &f), Some((x as i32 + 19, 41)));
+                // A solid white panel in the same position has no envelope seam.
+                for y in 30..53 {
+                    f.bgr[(y * 1920 + x) * 3..(y * 1920 + x + 38) * 3].fill(255);
+                }
+                assert_eq!(mail_icon(&v, &f), None);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn one_farm_or_chain_worker_per_screen() -> Result<()> {
