@@ -75,8 +75,6 @@ pub(super) fn require_templates(v: &Templates) -> Result<()> {
         "supply/purchase",
         "gold_chain/hp_count",
         "gold_chain/mp_count",
-        "gold_chain/hp_quote",
-        "gold_chain/mp_quote",
         // Check Pass 4.3.3 prerequisites before using a free sweep.
         "gold/map_name",
         "gold/map_one",

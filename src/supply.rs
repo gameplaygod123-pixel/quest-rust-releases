@@ -64,23 +64,7 @@ impl Item {
             _ => None,
         }
     }
-    fn chain_price(self) -> &'static str {
-        match self {
-            Self::Hp => "gold_chain/hp_quote", // 54,500 gold
-            Self::Mp => "gold_chain/mp_quote", // 10,000 gold
-        }
-    }
-    fn valid_chain_price(self, v: &Templates, f: &Frame) -> bool {
-        let key = self.chain_price();
-        let Some(price) = v.get(key) else {
-            return false;
-        };
-        // The shared coin emblem alone makes the two strips score 0.956
-        // against each other. Require the complete numeral string as well.
-        v.find(f, key, (785, 882, 628, 1178), 0.96, false).is_some()
-            && v.best(f, &crop(price, (6, 74, 220, 409)), (790, 879, 850, 1063), false)
-                .is_some_and(|(score, _)| score >= 0.985)
-    }
+    // Discounts change the total. Validate the item and exact quantity independently of price.
     fn valid_quote_amount(self, v: &Templates, f: &Frame, amount: u32) -> bool {
         let Some((count, _)) = self.input_plan(amount) else {
             return false;
@@ -90,7 +74,6 @@ impl Item {
             && v.find(f, count, (684, 758, 869, 1077), 0.988, false)
                 .is_some()
             && entered(v, f) == Some(amount)
-            && (amount == self.amount() || self.valid_chain_price(v, f))
             && v.find(f, "supply/purchase", (891, 994, 975, 1301), 0.97, false)
                 .is_some()
             && v.find(f, "supply/cancel", (894, 995, 617, 947), 0.95, false)
@@ -215,6 +198,8 @@ pub fn inspect(v: &Templates, raw: &Frame) -> serde_json::Value {
         "hp_panel": Item::Hp.panel(v,f), "mp_panel": Item::Mp.panel(v,f),
         "empty": v.score(f,"supply/empty",(683,760,867,1054)),
         "hp_quote": Item::Hp.valid_quote(v,f), "mp_quote": Item::Mp.valid_quote(v,f),
+        "dungeon_hp_ready": Item::Hp.valid_quote_amount(v, f, dungeon::batch(Item::Hp)),
+        "dungeon_mp_ready": Item::Mp.valid_quote_amount(v, f, dungeon::batch(Item::Mp)),
         "pad": keypad(v,f)
     })
 }
@@ -438,9 +423,6 @@ fn general_shop_button(v: &Templates, f: &Frame) -> Option<Point> {
 fn list_amount(s: &Screen, stop: Option<&Path>, item: Item, amount: u32) -> Result<Frame> {
     let (count, prefixes) = item.input_plan(amount).context("จำนวนยาไม่ตรงกับชนิดยา")?;
     s.v.require(&[count])?;
-    if amount != item.amount() {
-        s.v.require(&[item.chain_price()])?;
-    }
     for prefix in prefixes {
         s.v.require(&[&format!("supply/input_{prefix}")])?;
     }
@@ -928,6 +910,13 @@ impl Refill {
 mod tests {
     use super::*;
 
+    fn stamp(f: &mut Frame, t: &Frame, x: usize, y: usize) {
+        for (dy, row) in t.bgr.chunks_exact(t.width as usize * 3).enumerate() {
+            let i = ((y + dy) * f.width as usize + x) * 3;
+            f.bgr[i..i + row.len()].copy_from_slice(row);
+        }
+    }
+
     #[test]
     #[ignore = "requires local screen 6 captures"]
     fn replay_screen_six_shop() -> Result<()> {
@@ -955,12 +944,6 @@ mod tests {
             width: 1920,
             height: 1080,
             bgr: vec![0; 1920 * 1080 * 3],
-        };
-        let stamp = |f: &mut Frame, t: &Frame, x: usize, y: usize| {
-            for (dy, row) in t.bgr.chunks_exact(t.width as usize * 3).enumerate() {
-                let i = ((y + dy) * 1920 + x) * 3;
-                f.bgr[i..i + row.len()].copy_from_slice(row);
-            }
         };
         let mut label = v.get("supply/shop").context("missing shop label")?.clone();
         let close = v.get("supply/menu_open").context("missing menu close icon")?;
@@ -1047,6 +1030,36 @@ mod tests {
     }
 
     #[test]
+    fn dungeon_potions_require_exact_quantity_without_price() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        crate::gold_chain::require_templates(&v)?;
+        for (item, other) in [(Item::Hp, Item::Mp), (Item::Mp, Item::Hp)] {
+            let qty = dungeon::batch(item);
+            let mut f = Frame {
+                width: 1920,
+                height: 1080,
+                bgr: vec![219; 1920 * 1080 * 3],
+            };
+            // Leave the entire price strip blank.
+            stamp(&mut f, v.get(&item.key("title")).unwrap(), 620, 80);
+            stamp(&mut f, v.get(&item.key("effect")).unwrap(), 629, 284);
+            stamp(&mut f, v.get("supply/key").unwrap(), 1185, 783);
+            stamp(&mut f, v.get("supply/purchase").unwrap(), 996, 913);
+            stamp(&mut f, v.get("supply/cancel").unwrap(), 638, 914);
+            let count = item.input_plan(qty).unwrap().0;
+            stamp(&mut f, v.get(count).unwrap(), 880, 690);
+            assert!(item.valid_quote_amount(&v, &f, qty), "{item:?}");
+            assert!(!other.valid_quote_amount(&v, &f, dungeon::batch(other)));
+            let wrong = format!("supply/input_{}", qty / 10);
+            stamp(&mut f, v.get(&wrong).unwrap(), 890, 695);
+            assert!(!item.valid_quote_amount(&v, &f, qty), "missing zero for {item:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "local screen 9 potion captures"]
     fn replay_gold_chain_potion_quotes() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1070,16 +1083,10 @@ mod tests {
             assert!(item.valid_quote_amount(&v, &f, amount), "{quote}");
             assert!(!item.valid_quote(&v, &f));
             assert!(!other.valid_quote_amount(&v, &f, amount));
-            for y in 802..868 {
-                f.bgr[(y * 1920 + 872) * 3..(y * 1920 + 903) * 3].fill(219);
+            for y in 790..879 {
+                f.bgr[(y * 1920 + 850) * 3..(y * 1920 + 1063) * 3].fill(0);
             }
-            assert!(!item.valid_quote_amount(&v, &f, amount), "clipped price {quote}");
-            let price = v.get(other.chain_price()).context("missing price")?;
-            for (y, row) in price.bgr.chunks_exact(price.width as usize * 3).enumerate() {
-                let i = ((795 + y) * 1920 + 642) * 3;
-                f.bgr[i..i + row.len()].copy_from_slice(row);
-            }
-            assert!(!item.valid_quote_amount(&v, &f, amount), "wrong price {quote}");
+            assert!(item.valid_quote_amount(&v, &f, amount), "hidden price {quote}");
         }
         Ok(())
     }

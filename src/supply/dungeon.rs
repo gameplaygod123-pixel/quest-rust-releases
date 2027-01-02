@@ -5,7 +5,7 @@ use std::{fs, io::Write};
 const HP: u32 = 100;
 const MP: u32 = 500;
 
-fn batch(item: Item) -> u32 {
+pub(super) fn batch(item: Item) -> u32 {
     match item {
         Item::Hp => HP,
         Item::Mp => MP,
