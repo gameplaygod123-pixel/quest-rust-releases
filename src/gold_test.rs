@@ -2114,6 +2114,56 @@ fn attack(s: &Screen, skill: &mut usize) -> Result<()> {
     Ok(())
 }
 
+// Losing the nameplate is one episode, even when a minimap projection
+// briefly permits stationary combat or the movement probe restarts.
+#[derive(Default)]
+struct PlayerSearch {
+    frames: u8,
+    combo_used: bool,
+}
+
+impl PlayerSearch {
+    fn observe(&mut self, reading: pin_track::Read) {
+        use pin_track::Read::*;
+        match reading {
+            Direct(_) => *self = Self::default(),
+            Missing => self.frames = (self.frames + 1).min(30),
+            Verify | Standing { .. } => self.frames = 0,
+        }
+    }
+
+    fn attack_once(&mut self, mut press: impl FnMut(Point) -> Result<bool>) -> Result<Option<usize>> {
+        if self.frames < 3 || self.combo_used {
+            return Ok(None);
+        }
+        // A partially sent combo must not start again on the next frame.
+        self.combo_used = true;
+        let mut sent = 0;
+        for point in SKILLS {
+            if !press(point)? {
+                break;
+            }
+            sent += 1;
+        }
+        Ok(Some(sent))
+    }
+}
+
+fn search_attack_ready(v: &Templates, frame: &Frame) -> bool {
+    !dungeon_cleared(frame) && inside_dungeon(v, frame) && hp_ratio(v, frame) >= 0.025
+        && expanded(v, frame) && map_pin(v, frame).is_some()
+}
+
+fn press_search_skill(s: &Screen, point: Point, stop: Option<&Path>, deadline: Instant) -> Result<bool> {
+    let cancelled = || stopped(stop) || Instant::now() >= deadline;
+    if cancelled() || !search_attack_ready(s.v, &s.ensure_landscape()?) || cancelled() {
+        return Ok(false);
+    }
+    s.tap(point)?;
+    wait(0.14);
+    Ok(true)
+}
+
 // A character already at the jump point cannot get a fresh view by walking
 // toward it. On the two continuous floors, take one short step inward.
 fn name_rescan_step(pin: Point, already_moved: bool) -> Option<i32> {
@@ -2622,7 +2672,7 @@ pub fn run(
     let mut unread = 0;
     let mut jumps = JumpCheck::default();
     let mut lost = 0;
-    let mut missing_frames = 0;
+    let mut search = PlayerSearch::default();
     let mut moved_for_name = false;
     let mut last_status = Instant::now() - Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -2650,7 +2700,8 @@ pub fn run(
             hunter = original_mode.then(original::Hunter::default);
             spawn = pin_track::Spawn::default();
             tracker = Tracker::default();
-            missing_frames = 0;
+            search = PlayerSearch::default();
+            moved_for_name = false;
             survey = Survey::default();
             edges = footing::EdgeMemory::default();
             climb = recovery::Recovery::default();
@@ -2684,6 +2735,7 @@ pub fn run(
         let field = gold && hud;
         let hp = hp_ratio(s.v, &frame);
         if !field || hp < 0.025 {
+            search.frames = 0;
             survey.upper_empty = None;
             survey.bottom_sample = None;
             edges = footing::EdgeMemory::default();
@@ -2734,6 +2786,7 @@ pub fn run(
             continue;
         }
         if !expanded(s.v, &frame) {
+            search.frames = 0;
             survey.upper_empty = None;
             survey.bottom_sample = None;
             tracker.finisher.interrupt();
@@ -2817,6 +2870,7 @@ pub fn run(
             continue;
         }
         if let Some(status) = jumps.check(obs.marker) {
+            search.frames = 0;
             edges = footing::EdgeMemory::default();
             if jumps.pending.is_none() {
                 tracker = Tracker::default();
@@ -2855,6 +2909,7 @@ pub fn run(
         let pin = match lock.read(&obs, s.v, &frame) {
             combat::Location::Locked(pin) => pin,
             unavailable => {
+                search.frames = 0;
                 survey.upper_empty = None;
                 survey.bottom_sample = None;
                 tracker.map = pin_track::Track::default();
@@ -2929,6 +2984,7 @@ pub fn run(
         // A minimap projection is only useful for a verified, stationary
         // attack. Keep it out of the movement and clearance observations.
         let reading = tracker.map.read(s.v, &frame, reference.as_ref(), pin, &obs, raw_player);
+        search.observe(reading);
         let (player, stationary) = match reading {
             pin_track::Read::Direct(p) => (Some(p), None),
             pin_track::Read::Missing => (None, None),
@@ -2938,7 +2994,6 @@ pub fn run(
                 survey.pending_walk = None;
                 jumps.launch_pin = None;
                 fight = combat::Fight::default();
-                missing_frames = 0;
                 let pin_track::Read::Standing { player, mob } = reading else {
                     if combat_log {
                         let source = if tracker.map.using_backup() { "ป้ายสำรอง" } else { "มินิแมพ" };
@@ -2957,13 +3012,13 @@ pub fn run(
             }
             tracker.finisher.interrupt();
             survey.pending_walk = None;
-            missing_frames = (missing_frames + 1).min(30);
             clear = ClearWindow::default();
             fight = combat::Fight::default();
             // An obscured name never proves a floor clear. During an already
             // authorized descent only, the locked pin can guide us to the
             // down pad. Keep JumpCheck's repeated observations and gap guard.
             if survey.search_lower && obs.mobs.is_empty() && floor_band(pin.1) > 0 {
+                search.frames = 0;
                 let ground = raw_player.map(|a| terrain::assess(&frame, a)).unwrap_or_default();
                 let limits = edges.update(ground, pin)
                     .with_span(pin, footing::top_span(&frame, pin, s.v.half_ui()));
@@ -2976,7 +3031,24 @@ pub fn run(
                 continue;
             }
             jumps.launch_pin = None;
-            if missing_frames == 30 {
+            if search.frames == 3 {
+                s.say("ดันทอง -> พักจอยและค้นหาตัวละครใหม่");
+                save_look(root, s, frame, &obs)?;
+                // Keep the normal skill cursor intact and read a fresh frame
+                // before any combat, movement or clearance decision.
+                if !route_test {
+                    if let Some(sent) = search.attack_once(|p| press_search_skill(s, p, stop_file, deadline))? {
+                        if sent == SKILLS.len() {
+                            s.say(format!("ดันทอง -> ไม่พบตัวละคร หมุด {pin:?} กดสกิล 1 → 2 → 3 ครบหนึ่งชุด อ่านตำแหน่งใหม่"));
+                        } else {
+                            s.say(format!("ดันทอง -> ยุติชุดค้นหาตัวละครหลังส่ง {sent}/3 สกิล ตรวจจอใหม่"));
+                        }
+                    }
+                }
+                wait(0.22);
+                continue;
+            }
+            if search.frames == 30 {
                 // The map is still usable even if an effect obscures the name.
                 // Rescan after moving. Never infer a jump or a clear from a missing name.
                 if let Some((x, _)) = obs.marker.filter(|_| expanded(s.v, &frame)) {
@@ -2987,7 +3059,7 @@ pub fn run(
                         let probe = Limits { left: limits.left.min(9), right: limits.right.min(9) };
                         walk_on_floor(s, probe, x, target, JUMP_TOLERANCE)?;
                         tracker = Tracker::default();
-                        missing_frames = 0;
+                        search.frames = 0;
                         wait(0.35);
                         continue;
                     }
@@ -2999,7 +3071,7 @@ pub fn run(
                                 combat::walk_delta(s, delta)?;
                                 moved_for_name = true;
                                 tracker = Tracker::default();
-                                missing_frames = 0;
+                                search.frames = 0;
                                 wait(0.35);
                                 continue;
                             }
@@ -3013,14 +3085,9 @@ pub fn run(
                 wait(0.5);
                 continue;
             }
-            if missing_frames == 3 {
-                s.say("ดันทอง -> พักจอยและค้นหาตัวละครใหม่");
-                save_look(root, s, frame, &obs)?;
-            }
             wait(0.22);
             continue;
         };
-        missing_frames = 0;
         moved_for_name = false;
         let scan_floor = stationary.is_none() && (edges.needs_scan(pin) || climb.active());
         let ground = if scan_floor {
@@ -3216,6 +3283,93 @@ mod tests {
                 f.bgr[pos..pos + 3].copy_from_slice(&color);
             }
         }
+    }
+
+    #[test]
+    fn player_search_casts_once_until_direct_reacquisition() -> Result<()> {
+        use pin_track::Read::*;
+        let mut search = PlayerSearch::default();
+        let mut taps = Vec::new();
+        let mut press = |p| { taps.push(p); Ok(true) };
+        for i in 1..=40 {
+            search.observe(Missing);
+            assert_eq!(search.attack_once(&mut press)?, (i == 3).then_some(3));
+        }
+        assert_eq!(search.frames, 30);
+        search.frames = 0; // The movement probe cannot rearm the combo.
+        for sample in [Missing, Missing, Missing, Verify,
+            Standing { player: (980, 600), mob: (1000, 640) }, Missing, Missing, Missing]
+        {
+            search.observe(sample);
+            assert_eq!(search.attack_once(&mut press)?, None);
+        }
+        search.observe(Direct((990, 600)));
+        assert_eq!(search.frames, 0);
+        for i in 1..=3 {
+            search.observe(Missing);
+            assert_eq!(search.attack_once(&mut press)?, (i == 3).then_some(3));
+        }
+        assert_eq!(taps, SKILLS.repeat(2));
+        let half = taps[..3].iter().map(|&p| crate::viewport::input(crate::viewport::HALF, p))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(half, [(765, 396), (819, 396), (873, 396)]);
+        Ok(())
+    }
+
+    #[test]
+    fn player_search_cancellation_never_replays_a_partial_combo() -> Result<()> {
+        for stop_after in 0..3 {
+            let mut search = PlayerSearch::default();
+            for _ in 0..3 { search.observe(pin_track::Read::Missing); }
+            let mut taps = Vec::new();
+            let sent = search.attack_once(|p| {
+                if taps.len() == stop_after { return Ok(false); }
+                taps.push(p);
+                Ok(true)
+            })?;
+            assert_eq!(sent, Some(stop_after));
+            assert_eq!(taps, SKILLS[..stop_after]);
+            search.observe(pin_track::Read::Missing);
+            assert_eq!(search.attack_once(|_| panic!("unexpected repeat"))?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "local 960x540 gold_look captures"]
+    fn replay_player_search_guard() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        let mut count = 0;
+        for index in 1..=10 {
+            let path = root.join(format!("shots/gold_look_{index}.png"));
+            if !path.exists() { continue; }
+            let f = v.decode_image(&path)?;
+            let obs = observe(&v, &f, None)?;
+            if obs.player.is_some() || obs.marker.is_none() || obs.cleared { continue; }
+            let mut search = PlayerSearch::default();
+            let mut track = pin_track::Track::default();
+            let mut taps = Vec::new();
+            for _ in 0..6 {
+                search.observe(track.read(&v, &f, None, obs.marker.unwrap(), &obs, None));
+                search.attack_once(|p| {
+                    if !search_attack_ready(&v, &f) { return Ok(false); }
+                    taps.push(p);
+                    Ok(true)
+                })?;
+            }
+            assert_eq!(taps, SKILLS, "screen {index}");
+            for area in [MAP_EXPANDED, (0, 60, 0, 310)] {
+                let mut masked = f.clone();
+                paint(&mut masked, area, [0; 3]);
+                assert!(!search_attack_ready(&v, &masked));
+            }
+            println!("screen {index}: {} mobs, sent {taps:?}", obs.mobs.len());
+            count += 1;
+        }
+        assert!(count > 0);
+        Ok(())
     }
 
     #[test]
