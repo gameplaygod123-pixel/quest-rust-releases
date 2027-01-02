@@ -2593,7 +2593,6 @@ pub fn run(
     }
     let deadline = Instant::now() + Duration::from_secs_f64(minutes * 60.0);
     let mut skill = 0;
-    let mut waiting_since: Option<Instant> = None;
     let mut clear = ClearWindow::default();
     let mut lock = combat::PinGuard::default();
     let mut fight = combat::Fight::default();
@@ -2633,7 +2632,6 @@ pub fn run(
             recovery = MapRecovery::default();
             hunter = original_mode.then(original::Hunter::default);
             spawn = pin_track::Spawn::default();
-            waiting_since = None;
             tracker = Tracker::default();
             missing_frames = 0;
             survey = Survey::default();
@@ -2880,7 +2878,6 @@ pub fn run(
             jumps = JumpCheck::default();
             clear = ClearWindow::default();
             fight = combat::Fight::default();
-            waiting_since = None;
             edges = footing::EdgeMemory::default();
         }
         if survey.search_lower {
@@ -3059,23 +3056,6 @@ pub fn run(
             survey.stalled = 0;
             survey.upper_empty = None;
             let dx = mob.0 - mx;
-            let slots = skills::read(&frame);
-            let Some(selected) = skills::choose(skill, slots) else {
-                // A cooldown is neither a failed hit nor an empty floor.
-                // Keep battle state but reacquire on the next fresh frame.
-                let since = waiting_since.get_or_insert_with(Instant::now);
-                if combat_log || last_status.elapsed() >= Duration::from_secs(1) {
-                    s.say(format!("ดันทอง -> รอสกิล {slots:?} หมุด {pin:?}"));
-                    last_status = Instant::now();
-                }
-                if since.elapsed() >= Duration::from_secs(30) {
-                    save_look(root, s, frame, &obs)?;
-                    bail!("ดันทอง -> ไม่พบสกิลพร้อมใช้ต่อเนื่อง 30 วินาที");
-                }
-                wait(0.075);
-                continue;
-            };
-            waiting_since = None;
             let follow_up = matches!(finish, finisher::Decision::Strike(_));
             let remaining = if follow_up { 0 } else { combat::fill(&frame, mob) };
             let action = if stationary.is_some() { combat::Strike::Attack } else {
@@ -3103,7 +3083,6 @@ pub fn run(
             };
             if stopped(stop_file) {return Ok(0);}
             let first = skill;
-            skill = selected;
             attack(s, &mut skill)?;
             if stationary.is_none() {
                 if let Some(r) = &mut survey.recheck {
@@ -3116,15 +3095,14 @@ pub fn run(
             }
             if combat_log {
                 let hold = action == combat::Strike::Attack && fight.holding_for_damage();
-                s.say(format!("ดันทอง -> ใช้สกิล {} จากคิว {} {slots:?} หมุด {pin:?} มอน {mob:?} แถบ {remaining} ยืนต่อ {hold} {label} ผู้เล่น ({mx}, {my})",
-                    selected+1, first+1));
+                s.say(format!("ดันทอง -> วนสกิล {} พิกัด {:?} หมุด {pin:?} มอน {mob:?} แถบ {remaining} ยืนต่อ {hold} {label} ผู้เล่น ({mx}, {my})",
+                    first+1, SKILLS[first]));
             }
             if follow_up {
                 wait(0.20);
             }
             format!("{label} หมุด {pin:?} ระยะ {dx:+} | มอนชั้นนี้ {} ตัว",same.len())
         } else {
-            waiting_since = None;
             fight = combat::Fight::default();
             let band = floor_band(pin.1);
             let seen_before = survey.seen[band];

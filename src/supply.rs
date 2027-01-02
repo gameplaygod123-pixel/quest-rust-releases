@@ -423,7 +423,15 @@ fn general_shop_button(v: &Templates, f: &Frame) -> Option<Point> {
         if !v.half_ui() || !v.contains(f, "supply/menu_open", (0, 84, 1824, 1918), 0.95) {
             return None;
         }
-        v.find(f, "supply/shop", area, 0.93, true)
+        v.find(f, "supply/shop", area, 0.93, true).or_else(|| {
+            // A translucent shop label can blend into the city. Confirm the
+            // opposite end of the open menu before using its fixed position.
+            if (f.width, f.height) != (1920, 1080) {
+                return None;
+            }
+            v.find(f, "gold_chain/menu_exit", (980, 1080, 1810, 1920), 0.90, true)
+                .map(|_| (1502, 428))
+        })
     })
 }
 
@@ -919,6 +927,24 @@ impl Refill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires local screen 6 captures"]
+    fn replay_screen_six_shop() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut v = Templates::load(&root.join("templates"))?;
+        v.prepare_half_ui();
+        for file in ["gold_chain_error_6.png", "index6.png"] {
+            let mut f = read_png(&root.join(file))?;
+            assert_eq!(general_shop_button(&v, &f), Some((1502, 428)), "{file}");
+            let mut no_close = f.clone();
+            no_close.bgr[..84 * 1920 * 3].fill(0);
+            assert_eq!(general_shop_button(&v, &no_close), None);
+            f.bgr[980 * 1920 * 3..].fill(0);
+            assert_eq!(general_shop_button(&v, &f), None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn tinted_shop_label_requires_an_open_menu() -> Result<()> {
